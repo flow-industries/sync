@@ -7,7 +7,10 @@ import {
 import { isStale, MemoryIndex, MemoryRemote, MemoryVault } from "./fakes";
 
 async function setup(
-  options: { confirm?: (deletions: Deletions) => Promise<boolean> } = {},
+  options: {
+    confirm?: (deletions: Deletions) => Promise<boolean>;
+    unreadable?: () => number;
+  } = {},
 ) {
   const local = new MemoryVault();
   const remote = new MemoryRemote();
@@ -19,6 +22,7 @@ async function setup(
     index,
     configDir: ".obsidian",
     stale: isStale,
+    unreadable: options.unreadable,
     confirmDeletions: async (deletions) => {
       asked.push(deletions);
       return (await options.confirm?.(deletions)) ?? true;
@@ -535,6 +539,60 @@ describe("engine: mass deletions", () => {
     await w.engine.run();
     expect(w.asked).toEqual([{ local: 51, remote: 0 }]);
     expect(w.local.files.size).toBe(600);
+  });
+
+  test("one side reading as empty always asks, however few files the other holds", async () => {
+    for (const side of ["NOTE", "here"] as const) {
+      const w = await setup({ confirm: async () => false });
+      w.local.put("Only.md", "the only copy");
+      w.local.put("img/photo.png", new Uint8Array([1, 2, 3]));
+      await settled(w);
+      if (side === "NOTE") w.remote.items.clear();
+      else w.local.files.clear();
+      w.engine.remoteChanged();
+      await w.engine.run();
+      expect(w.asked).toEqual([
+        side === "NOTE" ? { local: 2, remote: 0 } : { local: 0, remote: 2 },
+      ]);
+      expect(w.local.trashed).toEqual([]);
+      expect(w.remote.removed).toEqual([]);
+      const { size } = side === "NOTE" ? w.local.files : w.remote.items;
+      expect(size).toBe(2);
+    }
+  });
+
+  test("an item NOTE holds but the device can't read never counts as deleted", async () => {
+    let unreadable = 1;
+    const w = await setup({ unreadable: () => unreadable });
+    w.local.put("A.md", "a");
+    w.local.put("B.md", "b");
+    await settled(w);
+    await w.remote.remove(w.remote.byPath("A.md")?.id ?? "");
+    w.engine.remoteChanged();
+    expect((await w.engine.run()).unreadable).toBe(1);
+    expect(localPaths(w.local)).toEqual(["A.md: a", "B.md: b"]);
+    expect(w.asked).toEqual([]);
+    unreadable = 0;
+    await w.engine.run();
+    expect(w.local.trashed).toEqual(["A.md"]);
+  });
+
+  test("a NOTE read that fails leaves every file alone and plans nothing", async () => {
+    const w = await setup();
+    w.local.put("Kept.md", "kept");
+    await settled(w);
+    const read = w.remote.read.bind(w.remote);
+    w.remote.read = () => Promise.reject(new Error("Vault locked"));
+    w.engine.remoteChanged();
+    expect(await w.engine.run().catch(String)).toBe("Error: Vault locked");
+    w.remote.read = read;
+    const list = w.remote.listAttachments.bind(w.remote);
+    w.remote.listAttachments = () => Promise.reject(new Error("Vault locked"));
+    expect(await w.engine.run().catch(String)).toBe("Error: Vault locked");
+    w.remote.listAttachments = list;
+    expect(w.local.text("Kept.md")).toBe("kept");
+    expect(w.local.trashed).toEqual([]);
+    expect((await w.engine.run()).applied).toBe(0);
   });
 });
 

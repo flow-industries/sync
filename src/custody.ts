@@ -2,8 +2,8 @@ import type { LinkedAccount } from "./account";
 import type {
   DeviceCheckpoint,
   DeviceCheckpointStore,
-  NoteDeviceCredentialStore,
-  NoteDeviceCredentials,
+  DeviceCredentialStore,
+  DeviceCredentials,
 } from "./device";
 
 /**
@@ -38,18 +38,16 @@ function parsed(text: string | null): unknown {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-function asCredentials(value: unknown): NoteDeviceCredentials | null {
+function asCredentials(value: unknown): DeviceCredentials | null {
   if (!isRecord(value)) return null;
-  const { accessToken, refreshToken, deviceId, userId, did, accessExpiresAt } =
-    value;
+  const { accessToken, refreshToken, deviceId, did, accessExpiresAt } = value;
   return typeof accessToken === "string" &&
     typeof refreshToken === "string" &&
     typeof deviceId === "string" &&
-    typeof userId === "string" &&
     typeof did === "string" &&
     did.startsWith("did:") &&
     typeof accessExpiresAt === "number"
-    ? { accessToken, refreshToken, deviceId, userId, did, accessExpiresAt }
+    ? { accessToken, refreshToken, deviceId, did, accessExpiresAt }
     : null;
 }
 function asCheckpoint(value: unknown): DeviceCheckpoint | null {
@@ -64,13 +62,13 @@ function asCheckpoint(value: unknown): DeviceCheckpoint | null {
 }
 
 /**
- * Everything a linked device keeps: its seed, Flow ID device tokens, the pin
+ * Everything a linked device keeps: its seed, its device tokens, the pin
  * it accepted and the account the person confirmed, each a secret under this
  * vault's own namespace. Obsidian's mobile secret storage is shared by every
  * vault on the device, so the namespace keeps two vaults' links apart.
  */
 export class Custody {
-  readonly credentials: NoteDeviceCredentialStore;
+  readonly credentials: DeviceCredentialStore;
   readonly checkpoints: DeviceCheckpointStore;
   private readonly ids: Record<
     "seed" | "credentials" | "checkpoint" | "account",

@@ -5,11 +5,11 @@ import {
   signedState,
   type UnlockPort,
 } from "@flow-industries/seal/internal/app/unlock";
-import { passkeyAdmin } from "@flow-industries/seal/internal/crypto/access-v3";
-import { AuthVaultTransport } from "@flow-industries/seal/internal/sync/vault-transport";
+import { passkeyAdmin } from "@flow-industries/seal/internal/crypto/access";
+import { VaultTransport } from "@flow-industries/seal/internal/sync/vault-transport";
 import {
   type AdminBrowser,
-  type FakeFlowId,
+  type FakeNote,
   TEST_DID,
 } from "@flow-industries/seal/internal/testing/kit";
 
@@ -24,7 +24,7 @@ const did = TEST_DID;
  * vault can only be the first one, and returned in its shape, so the
  * kit's `approveLink` and `openAdminVault` work on the new notepad.
  */
-export async function startOver(note: FakeFlowId): Promise<AdminBrowser> {
+export async function startOver(note: FakeNote): Promise<AdminBrowser> {
   const replaced = note.record();
   if (!replaced) throw new Error("No notepad to start over");
   const key = crypto.getRandomValues(new Uint8Array(32));
@@ -41,7 +41,7 @@ export async function startOver(note: FakeFlowId): Promise<AdminBrowser> {
     },
     "created",
   );
-  const created = new AuthVaultTransport(note.browserRpc, {
+  const created = new VaultTransport(note.browserRpc, {
     key,
     did,
     ...state,
@@ -53,23 +53,17 @@ export async function startOver(note: FakeFlowId): Promise<AdminBrowser> {
   }
   let checkpoint: CheckpointPolicy | null = savedCheckpoint(state);
   const port: UnlockPort = {
-    current: () => ({
-      userId: "owner",
-      did,
-      credentialId: "recreated",
-      sessionVersion: 1,
-    }),
+    current: () => ({ did, sessionVersion: 1 }),
     checkpoint: async () => checkpoint,
     saveCheckpoint: async (value) => {
       checkpoint = value;
     },
-    resolve: async () => ({ did, active: true, authorized: true }),
     readHeader: async () => {
       const current = note.record();
       return current ? { header: current.value, cid: current.cid } : null;
     },
     publish: async (publishedKey, published, expectedCid) => {
-      const reader = new AuthVaultTransport(note.browserRpc, {
+      const reader = new VaultTransport(note.browserRpc, {
         key: publishedKey,
         did,
         ...published,
@@ -79,7 +73,7 @@ export async function startOver(note: FakeFlowId): Promise<AdminBrowser> {
       reader.stop();
       if (previous?.cid !== expectedCid)
         throw new Error("Vault changed during publish");
-      const writer = new AuthVaultTransport(note.browserRpc, {
+      const writer = new VaultTransport(note.browserRpc, {
         key: publishedKey,
         did,
         ...published,
@@ -87,7 +81,10 @@ export async function startOver(note: FakeFlowId): Promise<AdminBrowser> {
       await writer.writeSnapshot(previous.entries, expectedCid);
       writer.stop();
     },
-    evaluatePrf: async () => prf.slice(),
+    evaluatePrf: async () => ({
+      credentialId: "recreated",
+      prf: prf.slice(),
+    }),
     runtime: (session) => localRuntime(session),
   };
   return { note, key, port, state, admin };

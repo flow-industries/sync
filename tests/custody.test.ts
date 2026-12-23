@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Custody, type SecretBackend } from "../src/custody";
-import type { DeviceCheckpoint, NoteDeviceCredentials } from "../src/device";
+import type { DeviceCheckpoint, DeviceCredentials } from "../src/device";
 
 /** Obsidian's secret storage: ids are lowercase alphanumeric with dashes, at most 64 characters. */
 class Secrets implements SecretBackend {
@@ -17,11 +17,10 @@ class Secrets implements SecretBackend {
     this.values.delete(id);
   }
 }
-const credentials: NoteDeviceCredentials = {
+const credentials: DeviceCredentials = {
   accessToken: "fnd_access",
   refreshToken: "fndr_refresh",
   deviceId: "device",
-  userId: "owner",
   did: "did:plc:abcdefghijklmnopqrstuvwx",
   accessExpiresAt: 1,
 };

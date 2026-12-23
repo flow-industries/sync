@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { SYNC_CONNECTION_FAILED } from "@flow-industries/seal";
+import {
+  SYNC_CONNECTION_FAILED,
+  SYNC_RECONNECT_REQUIRED,
+} from "@flow-industries/seal";
 import * as kit from "@flow-industries/seal/internal/testing/kit";
 import {
   type AdminBrowser,
   adminBrowser,
   approveLink,
   dropDevices,
-  type FakeFlowId,
-  fakeFlowId,
+  type FakeNote,
+  fakeNote,
   memoryStore,
   openAdminVault,
   TEST_DID,
@@ -19,25 +22,28 @@ import {
   CONNECTION_FAILED,
   createDeviceSeed,
   type DeviceCheckpoint,
+  type DeviceCredentials,
   deleteDeviceStorage,
   followsRead,
   isStaleWrite,
   type LinkPrompt,
   linkDevice,
-  type NoteDeviceCredentials,
-  type NoteDeviceFetch,
+  type NoteFetch,
   openDeviceVault,
+  SIGN_IN_AGAIN,
   SYNC_LOCKED,
+  SYNCED,
+  statusWords,
   type TrustLoss,
+  unlinkDevice,
 } from "../src/device";
 import { type Deletions, SyncEngine, type SyncIndex } from "../src/engine";
-import { linkPageFor } from "../src/link-page";
 import { MemoryIndex, MemoryVault } from "./fakes";
 import { startOver } from "./start-over";
 
 /**
  * Two Obsidian vaults linked as two devices of one NOTE notepad, syncing
- * through the device client against seal's in-memory Flow ID and PDS. Each
+ * through the device client against seal's in-memory NOTE server and account host. Each
  * device keeps its own local database; the vaults take turns so each step's
  * order is fixed.
  */
@@ -48,7 +54,7 @@ class Secrets implements SecretBackend {
   delete = (id: string) => void this.values.delete(id);
 }
 
-function obsidian(note: FakeFlowId, name: string) {
+function obsidian(note: FakeNote, name: string) {
   const local = new MemoryVault();
   /** Obsidian's "Automatically update internal links". */
   const links = { updated: true };
@@ -60,14 +66,18 @@ function obsidian(note: FakeFlowId, name: string) {
   const notices: string[] = [];
   /** Every mass deletion a round asked to confirm; each is approved, so a planned deletion would run. */
   const asked: Deletions[] = [];
-  /** While down, no request reaches Flow ID: what a dropped network looks like to the device. */
-  const network = { down: false };
+  /** While down, no request gets an answer; `answer` stands in for one server's answer, so a test can refuse or garble it. */
+  const network: {
+    down: boolean;
+    answer?: (url: URL, init: RequestInit) => Response | undefined;
+  } = { down: false };
   const controller: SyncController = new SyncController({
     custody,
     device: {
       createDeviceSeed,
       linkDevice,
       openDeviceVault,
+      unlinkDevice,
       locked: SYNC_LOCKED,
       followsRead,
       stale: isStaleWrite,
@@ -76,7 +86,9 @@ function obsidian(note: FakeFlowId, name: string) {
     fetch: (url, init) =>
       network.down
         ? Promise.reject(new TypeError("Failed to fetch"))
-        : note.fetch(url, init),
+        : Promise.resolve(
+            network.answer?.(new URL(url), init) ?? note.fetch(url, init),
+          ),
     local,
     configDir: ".obsidian",
     updatesLinks: () => links.updated,
@@ -138,11 +150,7 @@ async function link(
     await new Promise((resolve) => setTimeout(resolve, 10));
   const [prompt] = vault.prompts;
   if (!prompt) throw new Error("No prompt");
-  // The test Flow ID answers with its own verification address; neither seal nor the plugin passes it on.
-  expect(linkPageFor(prompt.userCode)).toBe(
-    "https://note.flow.talk/link?code=BCDF-GHJK",
-  );
-  expect(prompt.linkPage).toBe(linkPageFor(prompt.userCode));
+  expect(prompt.linkPage).toBe(`${TEST_HOST}/link?code=BCDF-GHJK`);
   expect(prompt.pairingCode).toMatch(
     /^[0-9A-HJKMNP-TV-Z]{4} [0-9A-HJKMNP-TV-Z]{4}$/,
   );
@@ -152,6 +160,17 @@ async function link(
   return linking;
 }
 
+/** The vault's phase once it stopped as removed, or the one it is stuck in. */
+async function removal(vault: Obsidian) {
+  for (
+    let wait = 0;
+    vault.controller.phase.kind !== "removed" && wait < 100;
+    wait++
+  )
+    await Bun.sleep(50);
+  return vault.controller.phase;
+}
+
 const opened: Obsidian[] = [];
 afterEach(() => {
   for (const vault of opened.splice(0)) vault.controller.close();
@@ -159,7 +178,7 @@ afterEach(() => {
 
 describe("two Obsidian vaults synced through NOTE", () => {
   test("link, confirm the account, sync both ways, rename, resolve a conflict, and stop on revocation", async () => {
-    const note = fakeFlowId();
+    const note = fakeNote();
     const admin = await adminBrowser(note);
     const a = obsidian(note, "aaaaaa");
     const b = obsidian(note, "bbbbbb");
@@ -235,12 +254,19 @@ describe("two Obsidian vaults synced through NOTE", () => {
     }
     expect(note.violations).toEqual([]);
 
+    // Only its tokens end: the first save finds out, and the vault stops there.
     note.revokeAll();
+    a.local.put("After.md", "never leaves");
     await a.controller.start();
-    expect(a.controller.phase.kind).toBe("removed");
+    await a.controller.syncNow();
+    expect(await removal(a)).toEqual({
+      kind: "removed",
+      message: REMOVED.revoked,
+    });
     expect(a.custody.seed()).toBeNull();
     expect(await a.custody.credentials.read()).toBeNull();
-    a.local.put("After.md", "never leaves");
+    expect(a.local.text("After.md")).toBe("never leaves");
+    expect(a.local.trashed).toEqual([]);
     await a.controller.syncNow();
     expect(a.controller.phase.kind).toBe("removed");
 
@@ -259,7 +285,7 @@ describe("two Obsidian vaults synced through NOTE", () => {
   }, 120_000);
 
   test("a vault removed under Access while syncing stops and wipes its keys, keeping its files", async () => {
-    const note = fakeFlowId();
+    const note = fakeNote();
     const admin = await adminBrowser(note);
     const a = obsidian(note, "cccccc");
     opened.push(a);
@@ -296,8 +322,8 @@ describe("two Obsidian vaults synced through NOTE", () => {
     expect(note.violations).toEqual([]);
   }, 60_000);
 
-  test("a failed connection to Flow ID reads as a wait, never a code, and syncs once it's back", async () => {
-    const note = fakeFlowId();
+  test("a failed connection reads as a wait, never a code, and syncs once it's back", async () => {
+    const note = fakeNote();
     const admin = await adminBrowser(note);
     const a = obsidian(note, "dddddd");
     opened.push(a);
@@ -306,7 +332,7 @@ describe("two Obsidian vaults synced through NOTE", () => {
     await a.controller.confirm();
     await a.controller.syncNow();
 
-    // Open: the device's own sync can't reach Flow ID, keeps the edit and says it will retry.
+    // Open: the device's own sync can't reach NOTE, keeps the edit and says it will retry.
     a.network.down = true;
     a.local.put("Open.md", "written while open");
     await a.controller.syncNow();
@@ -316,7 +342,7 @@ describe("two Obsidian vaults synced through NOTE", () => {
     });
     a.controller.close();
 
-    // Closed: an open that can't reach Flow ID stops in words.
+    // Closed: an open that can't reach anything stops in words.
     a.local.put("Closed.md", "written while closed");
     await a.controller.start();
     expect(a.controller.phase).toEqual({
@@ -343,13 +369,13 @@ describe("two Obsidian vaults synced through NOTE", () => {
   }, 60_000);
 
   test("an edit that reaches the device mid-round becomes a conflict copy, never overwritten", async () => {
-    const note = fakeFlowId();
+    const note = fakeNote();
     const admin = await adminBrowser(note);
     const seed = createDeviceSeed();
     const options = {
       host: TEST_HOST,
-      fetch: ((url, init) => note.fetch(url, init)) satisfies NoteDeviceFetch,
-      credentials: memoryStore<NoteDeviceCredentials>(),
+      fetch: ((url, init) => note.fetch(url, init)) satisfies NoteFetch,
+      credentials: memoryStore<DeviceCredentials>(),
       checkpoints: memoryStore<DeviceCheckpoint>(),
     };
     const prompt = Promise.withResolvers<LinkPrompt>();
@@ -427,6 +453,202 @@ describe("two Obsidian vaults synced through NOTE", () => {
 });
 
 /**
+ * Whatever NOTE or the account's host answers, the files here stay as they
+ * are: a refusal, an empty or garbled answer and another account's all leave
+ * edits queued, and syncing goes on once the answers are right again.
+ */
+describe("answers that must never touch a file here", () => {
+  const files = { "Kept.md": "synced", "Other.md": "synced too" };
+  async function syncing(name: string) {
+    const note = fakeNote();
+    const admin = await adminBrowser(note);
+    const vault = obsidian(note, name);
+    opened.push(vault);
+    for (const [path, text] of Object.entries(files))
+      vault.local.put(path, text);
+    await link(admin, vault);
+    await vault.controller.confirm();
+    await vault.controller.syncNow();
+    expect(vault.controller.phase).toEqual({ kind: "open", status: SYNCED });
+    vault.local.put("Late.md", "written meanwhile");
+    return { note, admin, vault };
+  }
+  type Syncing = Awaited<ReturnType<typeof syncing>>;
+  const kept = ({ vault }: Syncing) => {
+    expect(
+      Object.fromEntries(
+        [...vault.local.files.keys()].map((path) => [
+          path,
+          vault.local.text(path),
+        ]),
+      ),
+    ).toEqual({ ...files, "Late.md": "written meanwhile" });
+    expect(vault.local.trashed).toEqual([]);
+    expect(vault.asked).toEqual([]);
+  };
+  /** The answers are right again: the next sync sends what waited, over whatever stop came before. */
+  async function resumes(linked: Syncing) {
+    const { admin, note, vault } = linked;
+    vault.network.answer = undefined;
+    await vault.controller.syncNow();
+    await vault.controller.syncNow();
+    expect(vault.controller.phase).toEqual({ kind: "open", status: SYNCED });
+    kept(linked);
+    const web = await openAdminVault(admin);
+    await web.sync();
+    expect((await web.read()).notes.map((item) => item.path).sort()).toEqual([
+      "Kept.md",
+      "Late.md",
+      "Other.md",
+    ]);
+    web.lock();
+    expect(note.violations).toEqual([]);
+  }
+
+  test("a save refused for any reason keeps the edit queued and says why", async () => {
+    const linked = await syncing("a0a0a0");
+    const { vault } = linked;
+    for (const [status, body, words] of [
+      [400, { code: "INVALID_BODY" }, /tries again/u],
+      [403, { code: "RECONNECT_REQUIRED" }, /sign in again/u],
+      [403, { code: "ACCESS_CHANGE_FORBIDDEN" }, /tries again/u],
+      [408, { code: "UPLOAD_INCOMPLETE" }, /Connection failed/u],
+      [409, { code: "ACCOUNT_CHANGED" }, /sign in again/u],
+      [413, { code: "PROVIDER_LIMIT", reason: "quota" }, /full/u],
+      [413, { code: "PROVIDER_LIMIT", reason: "size" }, /refuses files/u],
+      [429, { code: "PROVIDER_LIMIT", reason: "rate" }, /limiting uploads/u],
+      [429, { code: "UPLOAD_BUSY" }, /in a moment/u],
+      [429, { code: "RATE_LIMITED" }, /limiting uploads/u],
+      [503, { code: "PDS_UNAVAILABLE" }, /tries again/u],
+      [500, "<html>a proxy's error page</html>", /tries again/u],
+    ] as const) {
+      vault.network.answer = (url) =>
+        url.pathname.startsWith("/api/vault/")
+          ? Response.json(body, { status })
+          : undefined;
+      await vault.controller.syncNow();
+      const { phase } = vault.controller;
+      if (phase.kind !== "open") throw new Error(JSON.stringify(phase));
+      expect(statusWords(phase.status)).toMatch(words);
+      kept(linked);
+    }
+    await resumes(linked);
+  }, 60_000);
+
+  test("permission that ended at the account waits for a sign-in, then syncs on", async () => {
+    const linked = await syncing("b0b0b0");
+    const { note, vault } = linked;
+    note.setConnected(false);
+    await vault.controller.syncNow();
+    await vault.controller.syncNow();
+    expect(vault.controller.phase).toEqual({
+      kind: "open",
+      status: SYNC_RECONNECT_REQUIRED,
+    });
+    expect(vault.notices).toEqual([`${SIGN_IN_AGAIN} ${KEPT}`]);
+    kept(linked);
+    note.setConnected(true);
+    await resumes(linked);
+  }, 60_000);
+
+  const uri = `at://${TEST_DID}/industries.flow.note.vault/vault`;
+  const garbled: [string, () => Response][] = [
+    [
+      "no notepad at all",
+      () => Response.json({ error: "RecordNotFound" }, { status: 400 }),
+    ],
+    ["an empty object", () => Response.json({})],
+    ["an empty body", () => new Response("")],
+    ["a page of HTML", () => new Response("<html>Sign in to Wi-Fi</html>")],
+    [
+      "a record with nothing in it",
+      () => Response.json({ uri, cid: "cid-0", value: {} }),
+    ],
+    [
+      "another account's record",
+      () =>
+        Response.json({
+          uri: uri.replace(TEST_DID, "did:plc:someoneelse"),
+          cid: "cid-0",
+          value: {},
+        }),
+    ],
+    [
+      "a paused account",
+      () => Response.json({ error: "RepoDeactivated" }, { status: 400 }),
+    ],
+  ];
+  test.each(garbled)(
+    "%s where the notepad was leaves every file, running or closed",
+    async (_, answer) => {
+      const linked = await syncing("c0c0c0");
+      const { vault } = linked;
+      vault.network.answer = (url) =>
+        url.pathname === "/xrpc/com.atproto.repo.getRecord"
+          ? answer()
+          : undefined;
+      await vault.controller.syncNow();
+      await Bun.sleep(100);
+      await vault.controller.syncNow();
+      kept(linked);
+      vault.controller.close();
+      await vault.controller.start();
+      expect(vault.controller.phase.kind).toBe("stopped");
+      kept(linked);
+      // It isn't a removal: the link stays, and Retry works once the notepad is back.
+      expect(vault.custody.seed()).not.toBeNull();
+      await resumes(linked);
+    },
+    60_000,
+  );
+
+  test("tokens that turn out to be another account's stop the vault", async () => {
+    const linked = await syncing("d0d0d0");
+    const { note, vault } = linked;
+    vault.controller.close();
+    const credentials = await vault.custody.credentials.read();
+    if (!credentials) throw new Error("Not linked");
+    await vault.custody.credentials.write({
+      ...credentials,
+      accessExpiresAt: 0,
+    });
+    vault.network.answer = (url) =>
+      url.pathname === "/api/devices/refresh"
+        ? Response.json({
+            accessToken: "fnd_other",
+            refreshToken: "fndr_other",
+            expiresIn: 900,
+            deviceId: "other",
+            did: "did:plc:someoneelse",
+          })
+        : undefined;
+    await vault.controller.start();
+    expect(vault.controller.phase).toEqual({
+      kind: "removed",
+      message: REMOVED.revoked,
+    });
+    kept(linked);
+    expect(note.violations).toEqual([]);
+  }, 60_000);
+
+  test("unlinking ends the device's tokens at NOTE and keeps the files", async () => {
+    const linked = await syncing("e0e0e0");
+    const { note, vault } = linked;
+    const credentials = await vault.custody.credentials.read();
+    await vault.controller.unlink();
+    expect(vault.controller.phase).toEqual({ kind: "unlinked" });
+    expect(vault.notices).toEqual([]);
+    kept(linked);
+    const refused = await note.fetch(`${TEST_HOST}/api/vault/record`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${credentials?.accessToken}` },
+      body: "{}",
+    });
+    expect(refused.status).toBe(401);
+  }, 60_000);
+});
+
+/**
  * With "Automatically update internal links" on, Obsidian rewrites a third
  * note's links for the new names, and the plugin pushes that edit before the
  * renames. Those renames skip NOTE's link repair: repairing again would
@@ -435,7 +657,7 @@ describe("two Obsidian vaults synced through NOTE", () => {
  */
 describe("links in another note across renames made in Obsidian", () => {
   async function linkedWith(files: Record<string, string>) {
-    const note = fakeFlowId();
+    const note = fakeNote();
     const admin = await adminBrowser(note);
     const vault = obsidian(note, "dddddd");
     opened.push(vault);
@@ -557,29 +779,25 @@ describe("a notepad started over in NOTE", () => {
   for (let n = 1; n <= 12; n++)
     files[`Inbox/Note ${n}.md`] = `# Note ${n}\n\nlinks [[Note ${n + 1}]]`;
 
-  const downloadedBlob = (init: RequestInit) =>
-    (
-      JSON.parse(typeof init.body === "string" ? init.body : "{}") as {
-        cid?: string;
-      }
-    ).cid ?? "";
   const snapshot = (vault: Obsidian) =>
     new Map([...vault.local.files].map(([path, file]) => [path, file.body]));
 
   async function linkedVault(name: string) {
-    const note = kit.fakeFlowId();
+    const note = kit.fakeNote();
     const admin = await kit.adminBrowser(note);
     /** The old notepad's blobs, once NOTE removed them: every download of one is refused as missing. */
     const gone = new Set<string>();
-    const flowId: FakeFlowId = {
+    const server: FakeNote = {
       ...note,
-      fetch: async (url, init) =>
-        new URL(url).pathname === "/api/atproto/note/download" &&
-        gone.has(downloadedBlob(init))
-          ? Response.json({ code: "NOT_FOUND" }, { status: 404 })
-          : note.fetch(url, init),
+      fetch: async (url, init) => {
+        const { pathname, searchParams } = new URL(url);
+        return pathname === "/xrpc/com.atproto.sync.getBlob" &&
+          gone.has(searchParams.get("cid") ?? "")
+          ? Response.json({ error: "BlobNotFound" }, { status: 404 })
+          : note.fetch(url, init);
+      },
     };
-    const vault = obsidian(flowId, name);
+    const vault = obsidian(server, name);
     opened.push(vault);
     for (const [path, body] of Object.entries(files))
       vault.local.put(path, body);
@@ -592,7 +810,7 @@ describe("a notepad started over in NOTE", () => {
       for (const blob of note.record()?.value.blobs ?? [])
         gone.add(blob.ref.$link);
     };
-    return { note, flowId, vault, dropBlobs };
+    return { note, server, vault, dropBlobs };
   }
   async function readAndLock(
     notepad: Awaited<ReturnType<typeof kit.openAdminVault>>,
@@ -603,15 +821,6 @@ describe("a notepad started over in NOTE", () => {
     } finally {
       notepad.lock();
     }
-  }
-  async function removal(vault: Obsidian) {
-    for (
-      let wait = 0;
-      vault.controller.phase.kind !== "removed" && wait < 100;
-      wait++
-    )
-      await Bun.sleep(50);
-    return vault.controller.phase;
   }
   /** Runs NOTE's side in `order`: the new notepad goes over the record with the old blobs removed, and every device token is revoked. */
   async function apply(
@@ -631,7 +840,7 @@ describe("a notepad started over in NOTE", () => {
   async function expectStoppedSafely(
     vault: Obsidian,
     before: ReturnType<typeof snapshot>,
-    record: ReturnType<kit.FakeFlowId["record"]>,
+    record: ReturnType<kit.FakeNote["record"]>,
     linked: Awaited<ReturnType<typeof linkedVault>>,
     fresh: kit.AdminBrowser | undefined,
   ) {
@@ -641,7 +850,7 @@ describe("a notepad started over in NOTE", () => {
     expect(vault.custody.seed()).toBeNull();
     expect(await vault.custody.credentials.read()).toBeNull();
     expect(await vault.custody.checkpoints.read()).not.toBeNull();
-    // Nothing reaches the PDS once access is gone: the record is the one NOTE left.
+    // Nothing reaches the account's host once access is gone: the record is the one NOTE left.
     expect(linked.note.record()).toEqual(record);
     expect(linked.note.violations).toEqual([]);
     if (fresh)
@@ -657,9 +866,9 @@ describe("a notepad started over in NOTE", () => {
 
   const orders = [
     ["NOTE starts over", ["start over"], "removed"],
-    ["Flow ID revokes the device", ["revoke"], "revoked"],
-    ["NOTE starts over, then revokes", ["start over", "revoke"], "revoked"],
-    ["NOTE revokes, then starts over", ["revoke", "start over"], "revoked"],
+    ["NOTE revokes the device", ["revoke"], "revoked"],
+    ["NOTE starts over, then revokes", ["start over", "revoke"], "removed"],
+    ["NOTE revokes, then starts over", ["revoke", "start over"], "removed"],
   ] as const;
 
   test.each(orders)(
@@ -695,7 +904,7 @@ describe("a notepad started over in NOTE", () => {
       vault.local.files.delete("Inbox/Note 3.md");
       const before = snapshot(vault);
       await vault.controller.start();
-      expect(vault.controller.phase).toEqual({
+      expect(await removal(vault)).toEqual({
         kind: "removed",
         message: REMOVED[reason],
       });
@@ -707,8 +916,10 @@ describe("a notepad started over in NOTE", () => {
   test("the old notepad's blobs going first only pauses syncing, until the new notepad stops it", async () => {
     const linked = await linkedVault("aaaabbbb");
     const { vault } = linked;
+    vault.controller.close();
     linked.dropBlobs();
     vault.local.put("Late.md", "written while the blobs were gone");
+    await vault.controller.start();
     await vault.controller.syncNow();
     await vault.controller.syncNow();
     expect(vault.controller.phase.kind).toBe("open");
@@ -754,7 +965,7 @@ describe("a notepad started over in NOTE", () => {
       ),
     );
     // A second vault linked to the new notepad receives every file, the attachment included.
-    const other = obsidian(linked.flowId, "ccccdddd");
+    const other = obsidian(linked.server, "ccccdddd");
     opened.push(other);
     await link((prompt) => kit.approveLink(fresh, prompt), other);
     await other.controller.confirm();

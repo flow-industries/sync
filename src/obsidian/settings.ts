@@ -1,6 +1,6 @@
 import { type App, type Plugin, PluginSettingTab, Setting } from "obsidian";
 import type { Phase, SyncController } from "../controller";
-import { statusWords } from "../device";
+import { NOTE_HOST, needsSignIn, statusWords } from "../device";
 import type { RoundResult } from "../engine";
 import { accountName, confirm } from "./modals";
 import { custodyNote, updatesLinks } from "./vault";
@@ -89,6 +89,18 @@ export class NoteSyncSettingTab extends PluginSettingTab {
           this.display();
         }),
       );
+    if (phase.kind === "open" && needsSignIn(phase.status))
+      new Setting(containerEl)
+        .setName("Sign in to NOTE again")
+        .setDesc(
+          "NOTE needs your permission again to save to your account. Your changes are kept here, and sync resumes once you sign in.",
+        )
+        .addButton((button) =>
+          button
+            .setButtonText("Open NOTE")
+            .setCta()
+            .onClick(() => window.open(NOTE_HOST)),
+        );
     if (linked) {
       new Setting(containerEl)
         .setName("Sync now")
@@ -101,6 +113,11 @@ export class NoteSyncSettingTab extends PluginSettingTab {
             this.display();
           }),
         );
+      const detail = controller.refusalDetail();
+      if (detail)
+        new Setting(containerEl)
+          .setName("Your account's host says")
+          .setDesc(detail);
       this.roundDetails(containerEl, controller.lastRound);
     }
     if (controller.stored())
@@ -150,6 +167,9 @@ export class NoteSyncSettingTab extends PluginSettingTab {
         .map(({ path, error }) => `${path || "Sync"}: ${error}`),
       round.unsyncable.length
         ? `Not synced (a script another plugin could run, a name one side can't store, a name that differs only in case, or an attachment over 32 MB): ${round.unsyncable.slice(0, 5).join(", ")}${round.unsyncable.length > 5 ? "…" : ""}`
+        : "",
+      round.unreadable
+        ? `NOTE holds ${round.unreadable} items this version of the plugin can't read. Until it can, files deleted in NOTE stay here. Update FLOW NOTE Sync.`
         : "",
       round.held.local || round.held.remote
         ? `Held back: ${round.held.local} deletions here and ${round.held.remote} in NOTE. Sync now to review them.`

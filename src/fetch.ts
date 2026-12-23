@@ -1,4 +1,4 @@
-import type { NoteDeviceFetch } from "./device";
+import type { NoteFetch } from "./device";
 
 /** The part of Obsidian's `requestUrl` this adapter uses. */
 export type RequestUrl = (request: {
@@ -51,7 +51,7 @@ function aborted(signal: AbortSignal | null | undefined): Promise<never> {
  * or mobile. `requestUrl` can't be cancelled, so an abort only stops waiting:
  * the device client already refuses anything that arrives after its deadline.
  */
-export function requestUrlFetch(requestUrl: RequestUrl): NoteDeviceFetch {
+export function requestUrlFetch(requestUrl: RequestUrl): NoteFetch {
   return async (url, init) => {
     init.signal?.throwIfAborted();
     const headers: Record<string, string> = {};

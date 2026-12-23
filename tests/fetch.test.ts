@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { IDBFactory } from "fake-indexeddb";
 import { handleDomain, linkedAccount } from "../src/account";
-import type { NoteDeviceFetch } from "../src/device";
+import type { NoteFetch } from "../src/device";
 import { type RequestUrl, requestUrlFetch } from "../src/fetch";
 import { deleteIndexes, IndexedDbIndex, indexName } from "../src/index-store";
 
@@ -52,7 +52,7 @@ describe("fetch over requestUrl", () => {
 describe("the linked account", () => {
   const did = "did:plc:abcdefghijklmnopqrstuvwx";
   const serve =
-    (routes: Record<string, () => Response>): NoteDeviceFetch =>
+    (routes: Record<string, () => Response>): NoteFetch =>
     async (url) =>
       routes[url]?.() ?? new Response("not found", { status: 404 });
 
@@ -90,7 +90,7 @@ describe("the linked account's handle", () => {
   const document = { id: did, alsoKnownAs: ["at://alice.example.com"] };
   /** The DID document, and DNS-over-HTTPS answering `records` as TXT data for the handle. */
   const withDns =
-    (records: string[], status = 0): NoteDeviceFetch =>
+    (records: string[], status = 0): NoteFetch =>
     async (url, init) => {
       if (url === `https://plc.directory/${did}`)
         return Response.json(document);
