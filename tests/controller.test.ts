@@ -18,12 +18,12 @@ import {
   type ControllerOptions,
   deviceName,
   KEPT,
+  KEY_CHANGED,
   KEY_MISSING,
   LINK_ABANDONED,
   LOCKED_ELSEWHERE,
   messageOf,
   REMOVED,
-  STRANDED,
   SyncController,
   UNLINKED_HERE_ONLY,
   UNVERIFIED_SYNC,
@@ -100,6 +100,7 @@ function deviceVault(
     discarded: 0,
     restoredAt: undefined as number | undefined,
     undecided: [] as string[],
+    kept: 0,
     /** What its syncs publish when they read the vault. */
     status: SYNCED as Parameters<SyncListener>[0],
     /** A status from one of the device's own syncs, as its schedule runs them. */
@@ -130,8 +131,11 @@ function deviceVault(
     },
     unreadable: () => state.unreadable,
     restoredAt: () => state.restoredAt,
-    undecided: () => state.undecided,
-    keepBoth: async () => ({ read: true, unreadable: 0 }),
+    undecided: () => [...state.undecided],
+    keepBoth: async () => {
+      state.kept++;
+      return { read: true, unreadable: 0 };
+    },
     subscribe: (listener) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -372,7 +376,7 @@ describe("controller", () => {
     };
     await h.controller.start();
     await h.controller.syncNow();
-    expect(h.notices).toEqual([STRANDED]);
+    expect(h.notices).toEqual([KEY_CHANGED]);
     expect(h.local.text("A.md")).toBe("NOTE's older text");
     const copy = [...h.local.files.keys()].find((path) =>
       path.startsWith("A conflict "),
@@ -439,7 +443,7 @@ describe("controller", () => {
               },
         ],
       });
-      expect(h.notices).toEqual(epoch === 1 ? [] : [STRANDED]);
+      expect(h.notices).toEqual(epoch === 1 ? [] : [KEY_CHANGED]);
       h.device.state.pull = true;
       await h.controller.syncNow();
       const texts = [...h.local.files.keys()].map((path) => h.local.text(path));
@@ -632,11 +636,19 @@ describe("controller", () => {
     h.remote.put("a", "A.md", "text");
     await h.controller.start();
     await h.controller.syncNow();
-    expect(h.controller.undecided()).toEqual({ count: 0, paths: [] });
+    expect(h.controller.undecided()).toEqual({ ids: [], paths: [] });
     h.device.state.undecided = ["a", "a folder"];
     for (let time = 0; time < 2; time++) h.device.state.emit(SYNC_UNDECIDED);
-    expect(h.controller.undecided()).toEqual({ count: 2, paths: ["A.md"] });
+    expect(h.controller.undecided()).toEqual({
+      ids: ["a", "a folder"],
+      paths: ["A.md"],
+    });
     expect(h.notices).toEqual([`${UNDECIDED} ${KEPT}`]);
+    // Only the files the person was shown: another one waiting by now is shown first.
+    await h.controller.keepBoth(["a"]);
+    expect(h.device.state.kept).toBe(0);
+    await h.controller.keepBoth(["a folder", "a"]);
+    expect(h.device.state.kept).toBe(1);
     h.controller.close();
   });
 

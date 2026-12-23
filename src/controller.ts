@@ -61,8 +61,8 @@ export const REMOVED: Record<RemovalReason, string> = {
   unverified:
     "This vault's link couldn't be verified. Link it again, and remove the unverified entry under Access in NOTE.",
 };
-export const STRANDED =
-  "NOTE's key changed while edits from this vault may still have been waiting to sync. Nothing is overwritten: where NOTE has different text, this vault's is kept as a conflict copy beside it.";
+export const KEY_CHANGED =
+  "NOTE's key changed, so this vault compares every file again. Nothing is lost: where NOTE has different text, this vault's is kept as a conflict copy beside it, and a file deleted in NOTE meanwhile comes back.";
 export const LOCKED_ELSEWHERE =
   "This vault is already syncing in another Obsidian window.";
 export const ALREADY_LINKED =
@@ -195,16 +195,21 @@ export class SyncController {
     return this.vault?.refusalDetail();
   }
 
-  /** The files that wait because the account's host has a version that may be older or newer; `count` includes any this vault has no file for. */
-  undecided(): { count: number; paths: string[] } {
+  /** The files that wait because the account's host has a version that may be older or newer; `ids` includes any this vault has no file for. */
+  undecided(): { ids: string[]; paths: string[] } {
     const ids = this.vault?.undecided() ?? [];
-    return { count: ids.length, paths: this.engine?.pathsOf(ids) ?? [] };
+    return { ids, paths: this.engine?.pathsOf(ids) ?? [] };
   }
 
-  /** The person's choice for `undecided` files: the host's version of each arrives as a copy beside this vault's. */
-  async keepBoth() {
+  /**
+   * The person's choice for the `undecided` files they were shown: the host's
+   * version of each arrives as a copy beside this vault's. Does nothing when
+   * other files wait by now, so they see those first.
+   */
+  async keepBoth(shown: readonly string[]) {
     const { vault, engine } = this;
     if (!vault || !engine || !this.ready) return;
+    if (`${[...vault.undecided()].sort()}` !== `${[...shown].sort()}`) return;
     await vault.keepBoth().catch(() => {});
     engine.remoteChanged();
     await this.round();
@@ -500,9 +505,6 @@ export class SyncController {
       if (!release)
         return this.set({ kind: "stopped", message: LOCKED_ELSEWHERE });
       this.release = release;
-      // Read before opening, which moves the pin to the notepad's current key epoch.
-      const pinned = await custody.checkpoints.read();
-      if (!this.live(generation)) return;
       const unlocking = device.openDeviceVault(seed, this.deviceOptions());
       this.unlocking = unlocking;
       const vault = await unlocking;
@@ -537,16 +539,13 @@ export class SyncController {
       });
       await engine.load();
       if (!this.live(generation)) return;
-      if (vault.stranded || (stored && stored.epoch !== pinned?.epoch)) {
-        // Either edits were left under the old key now, or an earlier open moved the pin and ended before it could tell.
+      if (vault.stranded || (stored && stored.epoch !== epoch)) {
+        // A new key starts the device's local database afresh. It no longer knows which edits never left, nor which versions are newer than an older copy the account's host may return.
         await engine.rebase();
         if (!this.live(generation)) return;
-        this.options.notify(STRANDED);
+        this.options.notify(KEY_CHANGED);
         // The saved index now has every file compared again, so the old copy isn't needed; one that stays is only reported at the next open.
         void vault.stranded?.discard().catch(() => {});
-      } else if (stored && stored.epoch !== epoch) {
-        await index.save({ epoch, entries: stored.entries });
-        if (!this.live(generation)) return;
       }
       this.engine = engine;
       this.unsubscribe.push(

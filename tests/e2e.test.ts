@@ -18,7 +18,7 @@ import {
   TEST_DID,
   TEST_HOST,
 } from "@flow-industries/seal/testing";
-import { KEPT, REMOVED, STRANDED, SyncController } from "../src/controller";
+import { KEPT, KEY_CHANGED, REMOVED, SyncController } from "../src/controller";
 import { Custody, type SecretBackend } from "../src/custody";
 import {
   CONNECTION_FAILED,
@@ -813,7 +813,7 @@ describe("an edit still waiting when the notepad's key changed", () => {
     });
     expect(files.length).toBe(3);
     expect(vault.local.trashed).toEqual([]);
-    expect(vault.notices).toContain(STRANDED);
+    expect(vault.notices).toContain(KEY_CHANGED);
     // The old key's edits are discarded once kept, so later opens leave the files alone and say nothing.
     vault.controller.close();
     vault.notices.length = 0;
@@ -889,7 +889,7 @@ describe("an account host that returns an older copy", () => {
         await a.controller.syncNow();
       }
     });
-    return { note, a, b, backup };
+    return { note, admin, a, b, backup };
   }
   const texts = (vault: Obsidian) =>
     [...vault.local.files.keys()].map((path) => vault.local.text(path)).sort();
@@ -923,16 +923,17 @@ describe("an account host that returns an older copy", () => {
       kind: "open",
       status: SYNC_UNDECIDED,
     });
-    expect(a.controller.undecided()).toEqual({ count: 1, paths: ["Plan.md"] });
+    const { ids, paths } = a.controller.undecided();
+    expect(paths).toEqual(["Plan.md"]);
     expect(a.notices.filter((said) => said.startsWith(UNDECIDED))).toHaveLength(
       1,
     );
     expect(a.local.text("Plan.md")).toBe("fourth");
     expect(a.local.files.size).toBe(3);
-    await a.controller.keepBoth();
+    await a.controller.keepBoth(ids);
     await a.controller.syncNow();
     expect(a.controller.phase).toEqual({ kind: "open", status: SYNCED });
-    expect(a.controller.undecided().count).toBe(0);
+    expect(a.controller.undecided().ids).toEqual([]);
     expect(a.local.text("Plan.md")).toBe("fourth");
     const both = [
       "fourth",
@@ -972,6 +973,45 @@ describe("an account host that returns an older copy", () => {
     ]);
     expect(a.local.trashed).toEqual([]);
     expect(a.controller.phase).toEqual({ kind: "open", status: SYNCED });
+  }, 60_000);
+
+  test("replaces and trashes nothing when the notepad's key changed too", async () => {
+    const { note, admin, a, backup } = await edited("e7e7e");
+    restore(note, backup);
+    await rekey(admin);
+    await a.turn();
+    await a.turn();
+    expect(a.local.text("Plan.md")).toBe("first");
+    expect(texts(a)).toEqual(["first", "fourth", "written after the backup"]);
+    expect(a.local.text("Later.md")).toBe("written after the backup");
+    expect(a.local.trashed).toEqual([]);
+    expect(a.notices.filter((said) => said === KEY_CHANGED)).toHaveLength(1);
+  }, 60_000);
+
+  test("keeps the text when the person keeps both and the host's version is a deletion", async () => {
+    const { note, admin, a, backup } = await edited("f7f7f");
+    restore(note, backup);
+    const web = await kit.openAdminVault(admin);
+    await web.sync();
+    const plan = (await web.read()).notes.find(
+      ({ path }) => path === "Plan.md",
+    );
+    await web.remove(plan?.id ?? "");
+    await web.permanentRemove(plan?.id ?? "");
+    await web.sync();
+    web.lock();
+    await a.controller.start();
+    await a.controller.syncNow();
+    const { ids, paths } = a.controller.undecided();
+    expect(paths).toEqual(["Plan.md"]);
+    expect(a.local.text("Plan.md")).toBe("fourth");
+    await a.controller.keepBoth(ids);
+    await a.controller.syncNow();
+    expect(texts(a)).toEqual(["fourth", "written after the backup"]);
+    expect([...a.local.files.keys()].sort()).toEqual([
+      "Later.md",
+      expect.stringMatching(/^Plan recovered draft [0-9a-f]{8}\.md$/u),
+    ]);
   }, 60_000);
 
   test("keeps every file and edit when the host never takes the newer copy", async () => {
