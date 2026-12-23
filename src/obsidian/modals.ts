@@ -2,7 +2,6 @@ import { type App, Modal, Notice, Setting } from "obsidian";
 import { handleDomain, type LinkedAccount } from "../account";
 import { messageOf, type SyncController } from "../controller";
 import type { LinkPrompt } from "../device";
-import { linkPageFor } from "../link-page";
 
 /** Asks a yes-or-no question; closing the modal answers no. */
 export function confirm(
@@ -113,18 +112,18 @@ export class LinkModal extends Modal {
   private renderPrompt(prompt: LinkPrompt | undefined) {
     const { contentEl } = this;
     if (!prompt) {
-      contentEl.createEl("p", { text: "Asking Flow ID for a code…" });
+      contentEl.createEl("p", { text: "Asking NOTE for a code…" });
       return;
     }
-    const page = linkPageFor(prompt.userCode);
+    const page = prompt.linkPage;
     if (!this.opened) {
       this.opened = true;
       window.open(page);
     }
     contentEl.createEl("p", {
-      text: "NOTE's link page opened in your default browser. Approve from the browser where you use NOTE: if that's another browser or profile, copy the link and open it there. Sign in if asked, enter the Flow ID code if the page asks for it, then type the device code below.",
+      text: "NOTE's link page opened in your default browser. Approve from the browser where you use NOTE: if that's another browser or profile, copy the link and open it there. Sign in if asked, enter the link code if the page asks for it, then type the device code below.",
     });
-    new Setting(contentEl).setName("Flow ID code").setDesc(prompt.userCode);
+    new Setting(contentEl).setName("Link code").setDesc(prompt.userCode);
     const secret = new Setting(contentEl)
       .setName("Device code")
       .setDesc(
@@ -184,11 +183,11 @@ export class LinkModal extends Modal {
       new Setting(contentEl)
         .setName(`@${account.handle}`)
         .setDesc(`Vouched for by the domain ${handleDomain(account.handle)}`);
-    new Setting(contentEl).setName("DID").setDesc(account.did);
+    new Setting(contentEl).setName("Account ID").setDesc(account.did);
     contentEl.createEl("p", {
       text: account.handle
         ? "Your notes will sync with this account's NOTE notepad. Check it is the account NOTE shows you, and that you know the domain: a handle under a domain you don't, however close it looks, isn't yours."
-        : "The account's handle couldn't be confirmed, so this is its DID. Check it is the account NOTE shows you: your notes will sync with this account's NOTE notepad.",
+        : "The account's handle couldn't be confirmed, so this is its account ID. Check it is the account NOTE shows you: your notes will sync with this account's NOTE notepad.",
     });
     new Setting(contentEl)
       .addButton((button) =>
@@ -198,7 +197,7 @@ export class LinkModal extends Modal {
           .onClick(async () => {
             await this.controller.unlink();
             new Notice(
-              "Unlinked. Remove this device under Access in NOTE, in the account it was linked to, if you can.",
+              "Unlinked. Nothing was synced. If you can open the account it was linked to, remove this device there, under Access in NOTE.",
               0,
             );
             this.close();

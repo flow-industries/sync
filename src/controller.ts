@@ -1,12 +1,16 @@
 import { type LinkedAccount, linkedAccount } from "./account";
 import type { Custody } from "./custody";
 import {
+  actionNeeded,
+  type DeviceCredentialStore,
+  type DeviceCredentials,
   type DeviceOptions,
   type DeviceVault,
   failureWords,
   type LinkOptions,
   type LinkPrompt,
-  type NoteDeviceFetch,
+  type NoteFetch,
+  SYNCED,
   type TrustLoss,
 } from "./device";
 import {
@@ -14,10 +18,8 @@ import {
   type LocalVault,
   type RoundResult,
   SyncEngine,
-  type SyncIndex,
 } from "./engine";
-import type { IndexKey } from "./index-store";
-import { NOTE_ORIGIN } from "./link-page";
+import type { IndexKey, IndexStore } from "./index-store";
 
 /** The device client calls the controller makes. */
 export interface DeviceClient {
@@ -27,9 +29,15 @@ export interface DeviceClient {
     seed: Uint8Array,
     options: DeviceOptions,
   ) => Promise<DeviceVault>;
+  /** Ends this device's tokens at NOTE. */
+  unlinkDevice: (
+    options: Pick<DeviceOptions, "host" | "fetch"> & {
+      credentials: DeviceCredentialStore;
+    },
+  ) => Promise<void>;
   /** The status the device's sync reports once it lost access and wiped its keys. */
   locked: string;
-  /** Whether the device publishes `status` only after a sync that read the vault. */
+  /** Whether the device publishes `status` only once one of its syncs has read the vault. */
   followsRead: (status: string) => boolean;
   /** Whether a write was refused because the item changed since it was read (`NoteChangedError`). */
   stale: (error: unknown) => boolean;
@@ -48,31 +56,37 @@ export type RemovalReason = "removed" | "revoked" | "unverified";
 export const REMOVED: Record<RemovalReason, string> = {
   removed:
     "This vault was removed from your NOTE notepad's access. Link it again to keep syncing.",
-  revoked: "Flow ID unlinked this vault. Link it again to keep syncing.",
+  revoked: "NOTE unlinked this vault. Link it again to keep syncing.",
   unverified:
     "This vault's link couldn't be verified. Link it again, and remove the unverified entry under Access in NOTE.",
 };
 export const STRANDED =
-  "NOTE's key changed while edits from this vault were still waiting to sync. Nothing is overwritten this time: where NOTE has different text, this vault's is kept as a conflict copy beside it.";
+  "NOTE's key changed while edits from this vault may still have been waiting to sync. Nothing is overwritten: where NOTE has different text, this vault's is kept as a conflict copy beside it.";
 export const LOCKED_ELSEWHERE =
   "This vault is already syncing in another Obsidian window.";
 export const ALREADY_LINKED =
   "This vault is still linked. Unlink it before linking it again.";
+export const UNVERIFIED_SYNC =
+  "NOTE or your account's host keeps answering with something this vault can't verify.";
+export const UNLINKED_HERE_ONLY =
+  "This vault is unlinked here, but NOTE couldn't be told. Remove the device under Access in NOTE.";
+export const LINK_ABANDONED =
+  "Linking stopped after it was approved in NOTE. If this device still shows under Access there, remove it.";
 export const KEY_MISSING =
   "This vault's device key is missing from Obsidian's secret storage, though its link isn't. Unlink it, then link it again.";
 
 export interface ControllerOptions {
   custody: Custody;
   device: DeviceClient;
-  /** Flow ID's origin. */
+  /** NOTE's origin. */
   host: string;
-  fetch: NoteDeviceFetch;
+  fetch: NoteFetch;
   local: LocalVault;
   configDir: string;
   /** Whether Obsidian rewrites links as it renames a file ("Automatically update internal links"). */
   updatesLinks: () => boolean;
   /** The index of one linked device: a new link never plans against another device's base. */
-  indexFor: (key: IndexKey) => SyncIndex;
+  indexFor: (key: IndexKey) => IndexStore;
   /** Deletes every index this Obsidian vault holds, for every device it was linked as. */
   forgetIndexes: () => Promise<void>;
   /**
@@ -95,6 +109,22 @@ const REMOTE_DEBOUNCE_MS = 500;
 const RETRY_MS = 30_000;
 /** How long closing waits for the device's running work, a token refresh included, to finish. */
 const DRAIN_MS = 15_000;
+/** How long an unlink waits for NOTE to end the device's tokens. */
+const UNLINK_MS = 10_000;
+
+/** NOTE refuses a longer device name. */
+const NAME_LIMIT = 64;
+
+/** `label` as NOTE accepts it: no control or invisible characters, which it refuses, and no longer than its limit. */
+export function deviceName(label: string): string {
+  let name = "";
+  const visible = label.replace(/\p{Cc}+/gu, " ").replace(/\p{Cf}+/gu, "");
+  for (const character of visible.trim()) {
+    if (name.length + character.length > NAME_LIMIT) break;
+    name += character;
+  }
+  return name.trim() || "Obsidian";
+}
 
 /** `work`, or nothing after `limit` ms; never rejects. */
 function within(work: Promise<unknown>, limit: number): Promise<void> {
@@ -133,12 +163,16 @@ export class SyncController {
   private pulling: Promise<void> | null = null;
   /** An open still unlocking the vault, which a close must stop too before the lock goes. */
   private unlocking: Promise<DeviceVault> | null = null;
-  /** Settles once the last closed device has stopped: nothing of it touches its database or the PDS. */
+  /** Settles once the last closed device has stopped: nothing of it touches its database or the network. */
   private stopped: Promise<void> = Promise.resolve();
   /** Settles once the last closed device's lock is released. */
   private released: Promise<void> = Promise.resolve();
   /** The last stop or removal told to the person, so a retry that fails the same way stays quiet. */
   private told: string | null = null;
+  /** The last thing sync asked the person to do, so it's said once until a sync goes through. */
+  private asked: string | null = null;
+  /** The vault was opened again after its sync locked, and no sync has read it since. */
+  private relocked = false;
   /** Bumped by every `forget`, so an engine opened before it never saves into an index it deleted. */
   private forgets = 0;
 
@@ -151,6 +185,11 @@ export class SyncController {
   /** The account the person confirmed, while linked. */
   account(): LinkedAccount | null {
     return this.options.custody.account();
+  }
+
+  /** The account host's own words for the refusal the last sync met, when it gave any. */
+  refusalDetail(): string | undefined {
+    return this.vault?.refusalDetail();
   }
 
   /** Whether anything of a link is stored, which Unlink then clears. */
@@ -231,8 +270,7 @@ export class SyncController {
       custody.saveSeed(seed);
       await device.linkDevice(seed, {
         ...this.deviceOptions(),
-        label,
-        noteOrigin: NOTE_ORIGIN,
+        label: deviceName(label),
         signal,
         onPrompt: (prompt) => this.set({ kind: "linking", prompt }),
       });
@@ -242,8 +280,13 @@ export class SyncController {
       this.set({ kind: "confirm", account });
       return account;
     } catch (error) {
+      const credentials = await custody.credentials.read();
       custody.wipe();
       if (this.phase.kind !== "removed") this.set({ kind: "unlinked" });
+      if (credentials) {
+        this.options.notify(LINK_ABANDONED);
+        void this.endTokens(credentials);
+      }
       throw error;
     } finally {
       this.linking = false;
@@ -258,14 +301,44 @@ export class SyncController {
     await this.open();
   }
 
-  /** Stops syncing and forgets the seed, the tokens, the sync index and the device's local database; the files stay. */
+  /**
+   * Stops syncing, forgets the seed, the tokens, the sync index and the
+   * device's local database, then has NOTE end the tokens; the files stay.
+   */
   async unlink() {
+    const { custody, notify } = this.options;
+    const credentials = await custody.credentials.read();
     await this.forget();
     this.set({ kind: "unlinked" });
+    if (credentials && !(await this.endTokens(credentials)))
+      notify(UNLINKED_HERE_ONLY);
+  }
+
+  /** Has NOTE end tokens already wiped here; answers whether it confirmed that in time. */
+  private async endTokens(credentials: DeviceCredentials): Promise<boolean> {
+    const { device, host, fetch } = this.options;
+    let latest = credentials;
+    const store: DeviceCredentialStore = {
+      read: async () => latest,
+      write: async (next) => {
+        latest = next;
+      },
+    };
+    let ended = false;
+    await within(
+      device.unlinkDevice({ host, fetch, credentials: store }).then(() => {
+        ended = true;
+      }),
+      UNLINK_MS,
+    );
+    return ended;
   }
 
   async syncNow() {
-    if (this.phase.kind === "stopped") return this.start();
+    if (this.phase.kind === "stopped") {
+      this.relocked = false;
+      return this.start();
+    }
     const { vault, engine, generation } = this;
     if (!vault || !engine) return;
     engine.reconsiderDeletions();
@@ -279,10 +352,10 @@ export class SyncController {
 
   /**
    * Syncs, and opens the gate for rounds once a sync has read the vault
-   * from the PDS. Until one has, the device's copy may be empty or old, and
-   * a round would read that as everything deleted. The device keeps syncing
-   * on its own schedule, backing off when refused; `statusChanged` asks
-   * again once one of those syncs goes through.
+   * from the account's host. Until one has, the device's copy may be empty
+   * or old, and a round would read that as everything deleted. The device
+   * keeps syncing on its own schedule, backing off when refused;
+   * `statusChanged` asks again once one of those syncs goes through.
    */
   private pull(vault: DeviceVault, generation: number): Promise<void> {
     if (this.pulling) return this.pulling;
@@ -290,8 +363,8 @@ export class SyncController {
     const pulling: Promise<void> = Promise.resolve()
       .then(() => vault.sync())
       .catch(() => ({ read: false }))
-      .then((report) => {
-        if (this.live(generation) && report.read) this.ready = true;
+      .then(({ read }) => {
+        if (read && this.live(generation)) this.ready = true;
       })
       .finally(() => {
         if (this.pulling === pulling) this.pulling = null;
@@ -374,8 +447,12 @@ export class SyncController {
       onRemoved: async (reason) => {
         // Called from inside the open that found the removal: waiting for that open would wait on itself, and its keys go now anyway.
         this.unlocking = null;
+        // A link that couldn't be verified still holds live tokens; the other removals mean NOTE already ended them.
+        const credentials =
+          reason === "unverified" ? await custody.credentials.read() : null;
         await this.forget();
         this.set({ kind: "removed", message: REMOVED[reason] });
+        if (credentials) void this.endTokens(credentials);
       },
     };
   }
@@ -405,6 +482,9 @@ export class SyncController {
       if (!release)
         return this.set({ kind: "stopped", message: LOCKED_ELSEWHERE });
       this.release = release;
+      // Read before opening, which moves the pin to the notepad's current key epoch.
+      const pinned = await custody.checkpoints.read();
+      if (!this.live(generation)) return;
       const unlocking = device.openDeviceVault(seed, this.deviceOptions());
       this.unlocking = unlocking;
       const vault = await unlocking;
@@ -419,25 +499,36 @@ export class SyncController {
         vault: checkpoint.vault,
         deviceId: credentials.deviceId,
       });
+      const { epoch } = checkpoint;
       const forgets = this.forgets;
+      const stored = await index.load();
       const engine = new SyncEngine({
         local: this.options.local,
         remote: vault,
         // An engine still finishing a write after an unlink or removal saves nothing: its index is gone, and must stay gone.
         index: {
-          load: () => index.load(),
-          save: (entries) =>
-            forgets === this.forgets ? index.save(entries) : Promise.resolve(),
+          load: async () => stored?.entries ?? [],
+          save: async (entries) => {
+            if (forgets === this.forgets) await index.save({ epoch, entries });
+          },
         },
         configDir: this.options.configDir,
         confirmDeletions: this.options.confirmDeletions,
         stale: device.stale,
+        unreadable: () => vault.unreadable(),
       });
       await engine.load();
       if (!this.live(generation)) return;
-      if (vault.stranded) {
-        engine.rebase();
+      if (vault.stranded || (stored && stored.epoch !== pinned?.epoch)) {
+        // Either edits were left under the old key now, or an earlier open moved the pin and ended before it could tell.
+        await engine.rebase();
+        if (!this.live(generation)) return;
         this.options.notify(STRANDED);
+        // The saved index now has every file compared again, so the old copy isn't needed; one that stays is only reported at the next open.
+        void vault.stranded?.discard().catch(() => {});
+      } else if (stored && stored.epoch !== epoch) {
+        await index.save({ epoch, entries: stored.entries });
+        if (!this.live(generation)) return;
       }
       this.engine = engine;
       this.unsubscribe.push(
@@ -448,6 +539,7 @@ export class SyncController {
         }),
         vault.subscribeTrustLoss((loss) => this.options.onTrustLoss(loss)),
       );
+      if (!this.live(generation)) return;
       if (this.phase.kind === "opening")
         this.set({ kind: "open", status: "Connecting" });
       // Pull first, so edits made here while closed meet the remote's as a conflict copy beside the note.
@@ -466,12 +558,28 @@ export class SyncController {
     if (status === this.options.device.locked) {
       // Locked means access changed and the keys are gone: opening again learns whether the device was removed.
       this.close();
-      void this.open();
+      if (this.relocked)
+        this.set({ kind: "stopped", message: `${UNVERIFIED_SYNC} ${KEPT}` });
+      else {
+        this.relocked = true;
+        // An open still subscribing hears a lock that came before it: that open ends first.
+        void Promise.resolve(this.opening).then(() => this.open());
+      }
       return;
+    }
+    if (this.options.device.followsRead(status)) this.relocked = false;
+    if (status === SYNCED) this.asked = null;
+    const action = actionNeeded(status);
+    if (action && action !== this.asked) {
+      this.asked = action;
+      this.options.notify(`${action} ${KEPT}`);
     }
     // The device syncs on its own schedule, backing off when refused: once one of its syncs has read the vault, one sync of ours learns so.
     if (!this.ready && !this.pulling && this.options.device.followsRead(status))
       void this.syncNow();
+    // Deletions held back while items were unreadable can go now, though nothing else may have changed.
+    if (this.ready && this.lastRound?.unreadable && !this.vault?.unreadable())
+      this.schedule(REMOTE_DEBOUNCE_MS);
     if (this.phase.kind === "open") this.set({ kind: "open", status });
   }
 
@@ -482,12 +590,11 @@ export class SyncController {
   }
 
   private async round() {
-    const { engine, vault, generation } = this;
-    if (!engine || !vault || !this.ready) return;
+    const { engine, generation } = this;
+    if (!engine || !this.ready) return;
     try {
       this.lastRound = await engine.run();
       if (!this.live(generation)) return;
-      if (this.lastRound.applied) void vault.sync().catch(() => {});
       if (this.lastRound.failed.length) this.schedule(RETRY_MS);
     } catch (error) {
       if (!this.live(generation)) return;
@@ -496,6 +603,7 @@ export class SyncController {
         failed: [{ path: "", error: messageOf(error) }],
         unsyncable: [],
         held: { local: 0, remote: 0 },
+        unreadable: this.vault?.unreadable() ?? 0,
       };
       this.schedule(RETRY_MS);
     }
@@ -503,15 +611,15 @@ export class SyncController {
   }
 }
 
-/** What the person reads for a failure: words for one Flow ID reported by code, else its own message. */
+/** What the person reads for a failure: words for a refused request, else its own message. */
 export const messageOf = (error: unknown) =>
   failureWords(error) ??
   (error instanceof Error ? error.message : String(error));
 
-/** Said after a stop Flow ID caused: syncing stopped, but nothing here changed. */
+/** Said when a refused request holds sync up: nothing here changed. */
 export const KEPT = "Your changes are kept.";
 
-/** What a stop says: one Flow ID caused also says the files here are kept. */
+/** What a stop says: one a refused request caused also says the files here are kept. */
 const stopMessageOf = (error: unknown) => {
   const words = failureWords(error);
   return words ? `${words} ${KEPT}` : messageOf(error);

@@ -29,8 +29,14 @@ export interface LocalVault {
   create(path: string, body: Body): Promise<boolean>;
   /** Replaces the text only if it is still exactly `expected`. */
   replace(path: string, expected: string, next: string): Promise<boolean>;
-  /** Replaces an attachment's bytes, which the caller checked just before. */
-  overwrite(path: string, bytes: Uint8Array): Promise<void>;
+  /** Replaces an attachment's bytes only if they are still exactly `expected`. */
+  overwrite(
+    path: string,
+    expected: Uint8Array,
+    next: Uint8Array,
+  ): Promise<boolean>;
+  /** Whether an open editor may hold changes to the file it hasn't saved yet, which a write or a deletion would lose. */
+  editing(path: string): Promise<boolean>;
   /** Renames without rewriting links elsewhere; false when `to` is taken or `from` is gone. */
   move(from: string, to: string): Promise<boolean>;
   /** Moves the file to the trash Obsidian is set to use. */
@@ -117,6 +123,8 @@ export interface RoundResult {
   unsyncable: string[];
   /** Deletions waiting for the person to confirm them. */
   held: Deletions;
+  /** Items NOTE holds that this device can't read; while there are any, nothing here is deleted. */
+  unreadable: number;
 }
 export interface EngineOptions {
   local: LocalVault;
@@ -133,6 +141,12 @@ export interface EngineOptions {
    * round read it; the round reads again and plans from there.
    */
   stale?: (error: unknown) => boolean;
+  /**
+   * How many items NOTE holds that the device can't read. They are missing
+   * from `read()`, which looks exactly like deleted, so while there are any
+   * no file here is deleted.
+   */
+  unreadable?: () => number;
   newId?: () => string;
 }
 
@@ -143,6 +157,8 @@ const MASS_DELETION_CEILING = 50;
 /** NOTE imports files up to this size; a larger attachment stays on this device. */
 export const MAX_ATTACHMENT_BYTES = 32_000_000;
 const MAX_PASSES = 3;
+export const OPEN_HERE =
+  "Open here, perhaps with changes that aren't saved yet. NOTE's change waits until it's saved or closed.";
 
 const deletionsOf = (steps: readonly Step[]): Deletions => ({
   local: steps.filter((step) => step.kind === "delete-local").length,
@@ -177,6 +193,15 @@ const isDeletion = (step: Step) =>
 const leaves = (from: string, to: string) => pathKey(from) !== pathKey(to);
 
 type Side = "local" | "remote";
+interface Sides {
+  local: readonly LocalItem[];
+  remote: readonly RemoteItem[];
+}
+/** Whether the plan deletes from one side because the other holds nothing at all, which a side that failed to load looks like too. */
+const emptied = (deletions: readonly Step[], { local, remote }: Sides) =>
+  deletions.some((step) =>
+    step.kind === "delete-local" ? !remote.length : !local.length,
+  );
 /**
  * The paths each side's items are leaving this pass, by the id leaving each.
  * A rename into one of them waits until its holder has left, and a cycle of
@@ -318,8 +343,9 @@ export class SyncEngine {
    * Forgets what the last sync agreed on, so the next round compares both
    * sides' text directly: equal text binds, different text keeps both. For
    * when the device's local database lost writes the index counts as synced.
+   * Saved at once: the reason to rebase may not show again after a restart.
    */
-  rebase() {
+  async rebase() {
     for (const entry of this.entries.values())
       Object.assign(entry, {
         hash: "",
@@ -328,7 +354,7 @@ export class SyncEngine {
         mtime: 0,
         size: 0,
       });
-    this.dirty = true;
+    await this.saveIndex();
   }
 
   private async round(): Promise<RoundResult> {
@@ -337,6 +363,7 @@ export class SyncEngine {
       failed: [],
       unsyncable: [],
       held: { local: 0, remote: 0 },
+      unreadable: this.options.unreadable?.() ?? 0,
     };
     for (let pass = 0; pass < MAX_PASSES && !this.stopped; pass++) {
       result.unsyncable = [];
@@ -356,8 +383,8 @@ export class SyncEngine {
         local: local.filter((item) => !frozenPaths.has(pathKey(item.path))),
         remote: remote.filter((item) => !frozen.has(item.id)),
         newId: this.newId,
-      });
-      const steps = await this.confirmed(planned, result);
+      }).filter((step) => !result.unreadable || step.kind !== "delete-local");
+      const steps = await this.confirmed(planned, { local, remote }, result);
       if (steps === "asked") {
         // Either side may have moved on while the person decided: plan again from fresh reads.
         this.remoteChanged();
@@ -422,11 +449,13 @@ export class SyncEngine {
    */
   private async confirmed(
     steps: Step[],
+    sides: Sides,
     result: RoundResult,
   ): Promise<Step[] | "asked"> {
     const keyOf = (step: Step) => `${step.kind}:${step.id}`;
     const deletions = steps.filter(isDeletion);
     const massive =
+      emptied(deletions, sides) ||
       deletions.length > MASS_DELETION_CEILING ||
       (deletions.length > MASS_DELETION &&
         deletions.length > this.entries.size / 10);
@@ -572,8 +601,22 @@ export class SyncEngine {
       : this.options.local.readBinary(path);
   }
 
+  /** Whether applying `step` replaces or trashes a file someone may be editing here. */
+  private async editing(step: Step) {
+    const replaces =
+      step.kind === "delete-local" ||
+      (step.kind === "update" && step.content === "remote");
+    return (
+      replaces &&
+      step.local !== undefined &&
+      (await this.options.local.editing(step.local.path))
+    );
+  }
+
   private async apply(step: Step, result: RoundResult, aside = false) {
     try {
+      // Before anything of the step runs: a conflict copy made for a write that then can't happen would be made again every round.
+      if (await this.editing(step)) throw new Error(OPEN_HERE);
       if (step.kind === "forget") this.entries.delete(step.id);
       else if (step.kind === "delete-remote") {
         await this.options.remote.remove(step.id, baseOf(step.remote));
@@ -726,13 +769,16 @@ export class SyncEngine {
 
   private async replaceAt(path: string, local: LocalItem, next: Body) {
     const current = await this.unchanged({ ...local, path });
-    if (current === null) return false;
-    if (typeof current !== "string" || typeof next !== "string") {
-      if (this.stopped) return false;
-      await this.options.local.overwrite(path, next as Uint8Array);
-      return true;
-    }
-    return current === next || this.options.local.replace(path, current, next);
+    if (current === null || this.stopped) return false;
+    const { local: vault } = this.options;
+    if (typeof current === "string")
+      return (
+        typeof next === "string" &&
+        (current === next || vault.replace(path, current, next))
+      );
+    return (
+      typeof next !== "string" && (await vault.overwrite(path, current, next))
+    );
   }
 
   /**

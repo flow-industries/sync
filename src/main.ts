@@ -7,9 +7,11 @@ import {
   followsRead,
   isStaleWrite,
   linkDevice,
+  NOTE_HOST,
   openDeviceVault,
   SYNC_LOCKED,
   type TrustLoss,
+  unlinkDevice,
 } from "./device";
 import { requestUrlFetch } from "./fetch";
 import { deleteIndexes, IndexedDbIndex, indexName } from "./index-store";
@@ -25,8 +27,6 @@ import {
   updatesLinks,
 } from "./obsidian/vault";
 
-/** Flow ID, which links devices and relays the encrypted vault to the person's PDS. */
-const FLOW_ID = "https://id.flow.industries";
 /** How long opening waits for another holder of this vault's link before saying it's syncing elsewhere. */
 const LOCK_WAIT_MS = 20_000;
 
@@ -45,11 +45,12 @@ export default class NoteSyncPlugin extends Plugin {
         createDeviceSeed,
         linkDevice,
         openDeviceVault,
+        unlinkDevice,
         locked: SYNC_LOCKED,
         followsRead,
         stale: isStaleWrite,
       },
-      host: FLOW_ID,
+      host: NOTE_HOST,
       fetch: requestUrlFetch(requestUrl),
       local: obsidianVault(this.app),
       configDir: this.app.vault.configDir,

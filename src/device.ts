@@ -1,12 +1,16 @@
 import {
   NoteChangedError,
+  NoteError,
+  type NoteErrorCode,
   parseSyncBackoff,
+  SYNC_BLOCKED,
   SYNC_BUSY,
   SYNC_CONNECTION_FAILED,
+  SYNC_HOST_SIZE,
   SYNC_QUOTA_REACHED,
+  SYNC_RECONNECT_REQUIRED,
   SYNC_TOO_LARGE,
   SYNCED,
-  transientFailure,
 } from "@flow-industries/seal";
 
 /** The one place the plugin imports the NOTE device client from. */
@@ -15,6 +19,8 @@ export {
   createDeviceSeed,
   type DeviceCheckpoint,
   type DeviceCheckpointStore,
+  type DeviceCredentialStore,
+  type DeviceCredentials,
   type DeviceOptions,
   type DeviceVault,
   deleteDeviceStorage,
@@ -23,13 +29,14 @@ export {
   type LinkOptions,
   type LinkPrompt,
   linkDevice,
-  type NoteDeviceCredentialStore,
-  type NoteDeviceCredentials,
-  type NoteDeviceFetch,
+  NOTE_HOST,
+  type NoteFetch,
   openDeviceVault,
   SYNC_LOCKED,
+  SYNCED,
   type SyncListener,
   type TrustLoss,
+  unlinkDevice,
 } from "@flow-industries/seal";
 
 /** Whether a compare-and-swap write was refused because the item changed in NOTE since it was read. */
@@ -37,57 +44,139 @@ export const isStaleWrite = (error: unknown) =>
   error instanceof NoteChangedError;
 
 /**
- * Whether the device publishes `status` only after a sync that read the
- * vault: one that went through, or one whose upload was refused for a full
- * quota or an oversized notepad, which the device reaches only after the
- * read. A rate limit can refuse the read itself, so it isn't one.
+ * Whether the device publishes `status` only once one of its syncs has read
+ * the vault: one that went through, or one whose save was refused. Reads are
+ * public, so a sign-in that ended or a limit can only refuse a save.
  */
-export function followsRead(status: string): boolean {
-  const refusal = parseSyncBackoff(status)?.refusal;
-  return (
-    status === SYNCED ||
-    refusal === SYNC_QUOTA_REACHED ||
-    refusal === SYNC_TOO_LARGE
-  );
-}
+export const followsRead = (status: string): boolean =>
+  status === SYNCED ||
+  status === SYNC_RECONNECT_REQUIRED ||
+  parseSyncBackoff(status) !== undefined;
 
 export const CONNECTION_FAILED =
-  "The connection to Flow ID failed. Try again in a moment.";
+  "The connection failed. Try again in a moment.";
 export const UNAVAILABLE =
-  "Flow ID isn't available right now. Try again in a moment.";
+  "NOTE isn't available right now. Try again in a moment.";
+export const HOST_UNAVAILABLE =
+  "Your account's host isn't available right now. Try again in a moment.";
 export const BUSY =
-  "Flow ID is busy with other uploads from your account. Try again in a moment.";
-export const REFUSED = "Flow ID couldn't complete that. Try again later.";
+  "NOTE is busy with other uploads from your account. Try again in a moment.";
+export const RATE_LIMITED = "NOTE got too many requests.";
+export const SIGN_IN_AGAIN =
+  "NOTE can't save to your account until you sign in again. Open NOTE in your browser and sign in.";
+export const ACCOUNT_CHANGED =
+  "NOTE answered for a different account, so nothing was synced. Unlink this vault, then link it to the account you want.";
+export const CONFLICT =
+  "Your notepad changed during the save. Try again in a moment.";
+export const TOO_LARGE = "Your notepad is too large to sync.";
+export const HOST_REFUSED = "Your account's host refused the upload.";
+export const HOST_FULL =
+  "Your account's host is full. Free some space there, or ask it for more.";
+export const HOST_SIZE =
+  "Your account's host refuses files as large as NOTE needs.";
+export const HOST_RATE = "Your account's host is limiting uploads.";
+export const LINK_ENDED =
+  "This link is no longer valid. Link this vault again.";
+export const OUTDATED =
+  "NOTE didn't accept this version of the plugin. Update FLOW NOTE Sync, then try again.";
+export const UNREADABLE =
+  "The answer from NOTE or your account's host couldn't be read. Try again later.";
+export const REFUSED = "NOTE couldn't complete that. Try again later.";
 
-/** The code of a refusal Flow ID's SDK threw: a string `code` beside a numeric `status`. */
-function refusalCode(error: unknown): string | undefined {
-  if (typeof error !== "object" || error === null) return undefined;
-  if (!("code" in error) || !("status" in error)) return undefined;
-  return typeof error.code === "string" && typeof error.status === "number"
-    ? error.code
-    : undefined;
+/** Words for every code NOTE's server or the device client reports, so none reaches the person. */
+const WORDS: Record<
+  NoteErrorCode | "CONNECTION_LOST" | "INVALID_RESPONSE",
+  string
+> = {
+  CONNECTION_LOST: CONNECTION_FAILED,
+  UPLOAD_INCOMPLETE: CONNECTION_FAILED,
+  INVALID_RESPONSE: UNREADABLE,
+  UNAVAILABLE,
+  PDS_UNAVAILABLE: HOST_UNAVAILABLE,
+  UPLOAD_BUSY: BUSY,
+  RATE_LIMITED,
+  SIGN_IN_REQUIRED: SIGN_IN_AGAIN,
+  RECONNECT_REQUIRED: SIGN_IN_AGAIN,
+  ACCOUNT_CHANGED,
+  CONFLICT,
+  TOO_LARGE,
+  PROVIDER_LIMIT: HOST_REFUSED,
+  BLOB_RETYPED: HOST_REFUSED,
+  INVALID_GRANT: LINK_ENDED,
+  EXPIRED_TOKEN: LINK_ENDED,
+  DEVICE_NOT_FOUND: LINK_ENDED,
+  INVALID_BODY: OUTDATED,
+  PROOF_INVALID: OUTDATED,
+  ACCESS_CHANGE_FORBIDDEN: OUTDATED,
+  NOT_FOUND: OUTDATED,
+  METHOD_NOT_ALLOWED: OUTDATED,
+  ORIGIN_DENIED: REFUSED,
+  AUTHORIZATION_PENDING: REFUSED,
+  SLOW_DOWN: REFUSED,
+  DEVICE_CODE_INVALID: REFUSED,
+  RECIPIENT_MISMATCH: REFUSED,
+  DEVICE_LIMIT: REFUSED,
+};
+const LIMIT_WORDS = { size: HOST_SIZE, quota: HOST_FULL, rate: HOST_RATE };
+
+/** When to try a limited request again, in whole minutes. */
+function retryWords(seconds: number | undefined): string {
+  if (seconds === undefined) return "Try again later.";
+  const minutes = Math.max(1, Math.ceil(seconds / 60));
+  return `Try again in ${minutes === 1 ? "a minute" : `${minutes} minutes`}.`;
 }
 
 /**
- * Words for a failure Flow ID reported by its code, so no code reaches the
- * person; undefined for any other failure, which says what went wrong itself.
- * A failed connection may be on either side, so its words blame neither.
- * `PDS_UNAVAILABLE` is also what an error page without a code reads as, such
- * as a gateway's during an outage.
+ * Words for a request NOTE or the account's host refused; undefined for any
+ * other failure, which says what went wrong itself. A failed connection may
+ * be on either side, so its words blame neither.
  */
 export function failureWords(error: unknown): string | undefined {
-  const transient = transientFailure(error);
-  if (transient === "connection") return CONNECTION_FAILED;
-  if (transient === "busy") return BUSY;
-  const code = refusalCode(error);
-  if (code === "PDS_UNAVAILABLE") return UNAVAILABLE;
-  return code === undefined ? undefined : REFUSED;
+  if (!(error instanceof NoteError)) return undefined;
+  const { code, reason, retryAfter } = error;
+  const words = reason
+    ? LIMIT_WORDS[reason]
+    : Object.hasOwn(WORDS, code)
+      ? WORDS[code as keyof typeof WORDS]
+      : REFUSED;
+  return words === RATE_LIMITED || words === HOST_RATE
+    ? `${words} ${retryWords(retryAfter)}`
+    : words;
 }
 
-/** What the status bar says for a device status. A failed connection or a busy Flow ID reads as a wait, since the device retries on its own. */
-export function statusWords(status: string): string {
-  if (status === SYNC_CONNECTION_FAILED)
-    return "Connection to Flow ID failed; changes are kept and sync resumes once it's back";
-  if (status === SYNC_BUSY) return "Syncing again in a moment";
-  return status;
+const STATUS_WORDS = new Map<string, string>([
+  [
+    SYNC_CONNECTION_FAILED,
+    "Connection failed; changes are kept and sync resumes once it's back",
+  ],
+  [SYNC_BUSY, "Syncing again in a moment"],
+  [
+    SYNC_BLOCKED,
+    "Couldn't sync; changes are kept and sync tries again on its own",
+  ],
+  [
+    SYNC_RECONNECT_REQUIRED,
+    "Open NOTE in your browser and sign in again; changes are kept until then",
+  ],
+]);
+/** What the status bar says for a device status. One the device retries on its own reads as a wait. */
+export const statusWords = (status: string): string =>
+  STATUS_WORDS.get(status) ?? status;
+
+/** Whether sync waits for the person to sign in to NOTE again. */
+export const needsSignIn = (status: string) =>
+  status === SYNC_RECONNECT_REQUIRED;
+
+/** What the person has to do before sync can go on, for a status that waiting alone won't clear. */
+export function actionNeeded(status: string): string | undefined {
+  if (needsSignIn(status)) return SIGN_IN_AGAIN;
+  switch (parseSyncBackoff(status)?.refusal) {
+    case SYNC_QUOTA_REACHED:
+      return HOST_FULL;
+    case SYNC_TOO_LARGE:
+      return `${TOO_LARGE} Delete notes or attachments you don't need.`;
+    case SYNC_HOST_SIZE:
+      return HOST_SIZE;
+  }
+  return undefined;
 }

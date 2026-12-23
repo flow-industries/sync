@@ -2,12 +2,16 @@ import { describe, expect, test } from "bun:test";
 import {
   type Deletions,
   MAX_ATTACHMENT_BYTES,
+  OPEN_HERE,
   SyncEngine,
 } from "../src/engine";
 import { isStale, MemoryIndex, MemoryRemote, MemoryVault } from "./fakes";
 
 async function setup(
-  options: { confirm?: (deletions: Deletions) => Promise<boolean> } = {},
+  options: {
+    confirm?: (deletions: Deletions) => Promise<boolean>;
+    unreadable?: () => number;
+  } = {},
 ) {
   const local = new MemoryVault();
   const remote = new MemoryRemote();
@@ -19,6 +23,7 @@ async function setup(
     index,
     configDir: ".obsidian",
     stale: isStale,
+    unreadable: options.unreadable,
     confirmDeletions: async (deletions) => {
       asked.push(deletions);
       return (await options.confirm?.(deletions)) ?? true;
@@ -286,6 +291,80 @@ describe("engine: after the first sync", () => {
     expect(w.local.text(copy ?? "")).toBe("typed meanwhile");
   });
 
+  test("never overwrites an attachment edited while the round runs", async () => {
+    const w = await setup();
+    w.local.put("Board.canvas", new Uint8Array([1]));
+    await settled(w);
+    const id = w.remote.byPath("Board.canvas")?.id ?? "";
+    w.remote.put(id, "Board.canvas", new Uint8Array([2]));
+    w.engine.remoteChanged();
+    w.local.beforeWrite = () => {
+      w.local.beforeWrite = undefined;
+      w.local.put("Board.canvas", new Uint8Array([3]));
+    };
+    const result = await w.engine.run();
+    expect(result.failed.map(({ path }) => path)).toEqual(["Board.canvas"]);
+    expect(w.local.files.get("Board.canvas")?.body).toEqual(
+      new Uint8Array([3]),
+    );
+    await settled(w);
+    const copy = [...w.local.files.keys()].find((path) =>
+      path.startsWith("Board conflict "),
+    );
+    expect(w.local.files.get("Board.canvas")?.body).toEqual(
+      new Uint8Array([2]),
+    );
+    expect(w.local.files.get(copy ?? "")?.body).toEqual(new Uint8Array([3]));
+  });
+
+  test("a file open in an editor waits for NOTE's edit until it closes, without piling up conflict copies", async () => {
+    const w = await setup();
+    w.local.put("Board.canvas", new Uint8Array([1]));
+    await settled(w);
+    const id = w.remote.byPath("Board.canvas")?.id ?? "";
+    const board = () => w.local.files.get("Board.canvas")?.body;
+    w.local.open.add("Board.canvas");
+    w.remote.put(id, "Board.canvas", new Uint8Array([2]));
+    w.engine.remoteChanged();
+    const waiting = await w.engine.run();
+    expect(waiting.failed).toEqual([
+      { path: "Board.canvas", error: OPEN_HERE },
+    ]);
+    expect(board()).toEqual(new Uint8Array([1]));
+    w.local.put("Board.canvas", new Uint8Array([3]));
+    for (let round = 0; round < 3; round++) await w.engine.run();
+    expect(board()).toEqual(new Uint8Array([3]));
+    expect(w.local.files.size).toBe(1);
+    expect(w.remote.byPath("Board.canvas")?.body).toEqual(new Uint8Array([2]));
+    w.local.open.clear();
+    await settled(w);
+    expect(board()).toEqual(new Uint8Array([2]));
+    const copies = [...w.local.files.keys()].filter((path) =>
+      path.startsWith("Board conflict "),
+    );
+    expect(copies).toHaveLength(1);
+    expect(w.local.files.get(copies[0] ?? "")?.body).toEqual(
+      new Uint8Array([3]),
+    );
+  });
+
+  test("a file open in an editor still sends its edits, and isn't trashed until it closes", async () => {
+    const w = await synced();
+    w.local.open.add("B.md");
+    w.local.put("B.md", "edited while open");
+    await settled(w);
+    const b = w.remote.byPath("B.md");
+    expect(b?.body).toBe("edited while open");
+    await w.remote.remove(b?.id ?? "");
+    w.engine.remoteChanged();
+    const waiting = await w.engine.run();
+    expect(waiting.failed).toEqual([{ path: "B.md", error: OPEN_HERE }]);
+    expect(w.local.text("B.md")).toBe("edited while open");
+    w.local.open.clear();
+    await settled(w);
+    expect(w.local.trashed).toEqual(["B.md"]);
+  });
+
   test("a NOTE edit that lands between the read and the push becomes a conflict, never overwritten", async () => {
     const w = await synced();
     const a = w.remote.byPath("A.md")?.id ?? "";
@@ -535,6 +614,60 @@ describe("engine: mass deletions", () => {
     await w.engine.run();
     expect(w.asked).toEqual([{ local: 51, remote: 0 }]);
     expect(w.local.files.size).toBe(600);
+  });
+
+  test("one side reading as empty always asks, however few files the other holds", async () => {
+    for (const side of ["NOTE", "here"] as const) {
+      const w = await setup({ confirm: async () => false });
+      w.local.put("Only.md", "the only copy");
+      w.local.put("img/photo.png", new Uint8Array([1, 2, 3]));
+      await settled(w);
+      if (side === "NOTE") w.remote.items.clear();
+      else w.local.files.clear();
+      w.engine.remoteChanged();
+      await w.engine.run();
+      expect(w.asked).toEqual([
+        side === "NOTE" ? { local: 2, remote: 0 } : { local: 0, remote: 2 },
+      ]);
+      expect(w.local.trashed).toEqual([]);
+      expect(w.remote.removed).toEqual([]);
+      const { size } = side === "NOTE" ? w.local.files : w.remote.items;
+      expect(size).toBe(2);
+    }
+  });
+
+  test("an item NOTE holds but the device can't read never counts as deleted", async () => {
+    let unreadable = 1;
+    const w = await setup({ unreadable: () => unreadable });
+    w.local.put("A.md", "a");
+    w.local.put("B.md", "b");
+    await settled(w);
+    await w.remote.remove(w.remote.byPath("A.md")?.id ?? "");
+    w.engine.remoteChanged();
+    expect((await w.engine.run()).unreadable).toBe(1);
+    expect(localPaths(w.local)).toEqual(["A.md: a", "B.md: b"]);
+    expect(w.asked).toEqual([]);
+    unreadable = 0;
+    await w.engine.run();
+    expect(w.local.trashed).toEqual(["A.md"]);
+  });
+
+  test("a NOTE read that fails leaves every file alone and plans nothing", async () => {
+    const w = await setup();
+    w.local.put("Kept.md", "kept");
+    await settled(w);
+    const read = w.remote.read.bind(w.remote);
+    w.remote.read = () => Promise.reject(new Error("Vault locked"));
+    w.engine.remoteChanged();
+    expect(await w.engine.run().catch(String)).toBe("Error: Vault locked");
+    w.remote.read = read;
+    const list = w.remote.listAttachments.bind(w.remote);
+    w.remote.listAttachments = () => Promise.reject(new Error("Vault locked"));
+    expect(await w.engine.run().catch(String)).toBe("Error: Vault locked");
+    w.remote.listAttachments = list;
+    expect(w.local.text("Kept.md")).toBe("kept");
+    expect(w.local.trashed).toEqual([]);
+    expect((await w.engine.run()).applied).toBe(0);
   });
 });
 

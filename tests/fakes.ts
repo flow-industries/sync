@@ -8,6 +8,8 @@ import type {
   SyncIndex,
   WriteOptions,
 } from "../src/engine";
+import { sameBytes } from "../src/hash";
+import type { IndexStore, StoredIndex } from "../src/index-store";
 import { isNotePath, pathKey } from "../src/paths";
 import type { Body, Entry } from "../src/plan";
 
@@ -19,6 +21,8 @@ export class MemoryVault implements LocalVault {
   files = new Map<string, { body: Body; mtime: number }>();
   trashed: string[] = [];
   beforeWrite?: (path: string) => void;
+  /** Files an open editor may hold unsaved changes to. */
+  open = new Set<string>();
   private clock = 1;
 
   put(path: string, body: Body) {
@@ -68,9 +72,16 @@ export class MemoryVault implements LocalVault {
     this.put(path, next);
     return true;
   }
-  async overwrite(path: string, bytes: Uint8Array) {
+  async overwrite(path: string, expected: Uint8Array, next: Uint8Array) {
     this.beforeWrite?.(path);
-    this.put(path, bytes.slice());
+    const body = this.files.get(path)?.body;
+    if (!(body instanceof Uint8Array) || !sameBytes(body, expected))
+      return false;
+    this.put(path, next.slice());
+    return true;
+  }
+  async editing(path: string) {
+    return this.open.has(path);
   }
   async move(from: string, to: string) {
     const file = this.files.get(from);
@@ -240,6 +251,17 @@ export class MemoryRemote implements RemoteVault {
   }
 }
 
+/** One linked device's index, as it survives a restart. */
+export class MemoryIndexStore implements IndexStore {
+  stored: StoredIndex | null = null;
+  async load() {
+    return structuredClone(this.stored);
+  }
+  async save(index: StoredIndex) {
+    this.stored = structuredClone(index);
+  }
+}
+
 export class MemoryIndex implements SyncIndex {
   entries: Entry[] = [];
   async load() {
@@ -247,8 +269,5 @@ export class MemoryIndex implements SyncIndex {
   }
   async save(entries: Entry[]) {
     this.entries = structuredClone(entries);
-  }
-  async clear() {
-    this.entries = [];
   }
 }

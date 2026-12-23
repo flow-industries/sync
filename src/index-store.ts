@@ -1,4 +1,3 @@
-import type { SyncIndex } from "./engine";
 import type { Entry } from "./plan";
 
 const STORE = "index";
@@ -22,6 +21,30 @@ export interface IndexKey {
   vault: string;
   deviceId: string;
 }
+
+/** What the last sync agreed on, and the notepad's key epoch it agreed on it in. */
+export interface StoredIndex {
+  /**
+   * An entry may count an edit as synced that only reached this epoch's
+   * local database, so it can't be trusted once the notepad has moved on to
+   * another key.
+   */
+  epoch: number;
+  entries: Entry[];
+}
+/** Where one linked device's index lives between opens. */
+export interface IndexStore {
+  load(): Promise<StoredIndex | null>;
+  save(index: StoredIndex): Promise<void>;
+}
+
+const isStored = (value: unknown): value is StoredIndex =>
+  typeof value === "object" &&
+  value !== null &&
+  "epoch" in value &&
+  typeof value.epoch === "number" &&
+  "entries" in value &&
+  Array.isArray(value.entries);
 
 /** The database name of one linked device's index, under this Obsidian vault's namespace. */
 export const indexName = (
@@ -47,7 +70,7 @@ export async function deleteIndexes(
  * outside the vault folder, so git or another sync tool never copies it to a
  * machine where it would describe a different link.
  */
-export class IndexedDbIndex implements SyncIndex {
+export class IndexedDbIndex implements IndexStore {
   constructor(
     private readonly name: string,
     private readonly factory: IDBFactory = indexedDB,
@@ -59,23 +82,23 @@ export class IndexedDbIndex implements SyncIndex {
     return request(req);
   }
 
-  async load(): Promise<Entry[]> {
+  async load(): Promise<StoredIndex | null> {
     const db = await this.open();
     try {
       const value = await request<unknown>(
         db.transaction(STORE).objectStore(STORE).get(KEY),
       );
-      return Array.isArray(value) ? (value as Entry[]) : [];
+      return isStored(value) ? value : null;
     } finally {
       db.close();
     }
   }
 
-  async save(entries: Entry[]): Promise<void> {
+  async save(index: StoredIndex): Promise<void> {
     const db = await this.open();
     try {
       const transaction = db.transaction(STORE, "readwrite");
-      transaction.objectStore(STORE).put(entries, KEY);
+      transaction.objectStore(STORE).put(index, KEY);
       await new Promise<void>((resolve, reject) => {
         transaction.oncomplete = () => resolve();
         transaction.onerror = () => reject(failure(transaction.error));

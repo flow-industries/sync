@@ -1,4 +1,4 @@
-import type { NoteDeviceFetch } from "./device";
+import type { NoteFetch } from "./device";
 
 /** The account a link bound this vault to, as shown before the first upload. */
 export interface LinkedAccount {
@@ -15,7 +15,7 @@ const HANDLE =
   /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$/u;
 const TIMEOUT_MS = 8_000;
 
-async function getJson(fetch: NoteDeviceFetch, url: string): Promise<unknown> {
+async function getJson(fetch: NoteFetch, url: string): Promise<unknown> {
   const response = await fetch(url, {
     method: "GET",
     headers: { Accept: "application/json" },
@@ -62,7 +62,7 @@ function claimedHandle(document: unknown, did: string): string | null {
 async function answersOverHttps(
   handle: string,
   did: string,
-  fetch: NoteDeviceFetch,
+  fetch: NoteFetch,
 ): Promise<boolean> {
   try {
     const response = await fetch(`https://${handle}/.well-known/atproto-did`, {
@@ -83,7 +83,7 @@ async function answersOverHttps(
 async function answersOverDns(
   handle: string,
   did: string,
-  fetch: NoteDeviceFetch,
+  fetch: NoteFetch,
 ): Promise<boolean> {
   try {
     const name = `_atproto.${handle}`;
@@ -124,7 +124,7 @@ async function answersOverDns(
  */
 export async function linkedAccount(
   did: string,
-  fetch: NoteDeviceFetch,
+  fetch: NoteFetch,
 ): Promise<LinkedAccount> {
   try {
     const url = documentUrl(did);
