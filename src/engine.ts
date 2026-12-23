@@ -335,8 +335,9 @@ export class SyncEngine {
    * Forgets what the last sync agreed on, so the next round compares both
    * sides' text directly: equal text binds, different text keeps both. For
    * when the device's local database lost writes the index counts as synced.
+   * Saved at once: the reason to rebase may not show again after a restart.
    */
-  rebase() {
+  async rebase() {
     for (const entry of this.entries.values())
       Object.assign(entry, {
         hash: "",
@@ -345,7 +346,7 @@ export class SyncEngine {
         mtime: 0,
         size: 0,
       });
-    this.dirty = true;
+    await this.saveIndex();
   }
 
   private async round(): Promise<RoundResult> {

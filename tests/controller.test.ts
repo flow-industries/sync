@@ -52,7 +52,7 @@ import {
   UNREADABLE,
 } from "../src/device";
 import { sha256 } from "../src/hash";
-import { isStale, MemoryIndex, MemoryRemote, MemoryVault } from "./fakes";
+import { isStale, MemoryIndexStore, MemoryRemote, MemoryVault } from "./fakes";
 
 class Secrets implements SecretBackend {
   values = new Map<string, string>();
@@ -157,7 +157,7 @@ async function harness(
   if (options.confirmed ?? true) custody.confirmAccount({ did });
   const local = new MemoryVault();
   const remote = new MemoryRemote();
-  const index = new MemoryIndex();
+  const index = new MemoryIndexStore();
   const device = deviceVault(remote, options.stranded, options.stopping);
   const forgotten: string[] = [];
   const notices: string[] = [];
@@ -188,7 +188,9 @@ async function harness(
     configDir: ".obsidian",
     updatesLinks: () => true,
     indexFor: () => index,
-    forgetIndexes: async () => index.clear(),
+    forgetIndexes: async () => {
+      index.stored = null;
+    },
     hold: options.hold ?? (async () => (options.held ? null : () => {})),
     forgetDevice: async (seed) => {
       forgotten.push(`seed ${seed[0]}`);
@@ -293,20 +295,23 @@ describe("controller", () => {
     const h = await harness();
     await h.controller.start();
     await h.controller.syncNow();
-    h.index.entries = [
-      {
-        id: "a",
-        path: "A.md",
-        revision: "r",
-        digest: "d",
-        hash: "h",
-        mtime: 1,
-        size: 1,
-      },
-    ];
+    h.index.stored = {
+      epoch: 1,
+      entries: [
+        {
+          id: "a",
+          path: "A.md",
+          revision: "r",
+          digest: "d",
+          hash: "h",
+          mtime: 1,
+          size: 1,
+        },
+      ],
+    };
     await h.controller.unlink();
     expect(h.forgotten).toEqual(["seed 1"]);
-    expect(h.index.entries).toEqual([]);
+    expect(h.index.stored).toBeNull();
     expect(h.secrets.values.has("flow-note-0123456789abcdef-tokens")).toBe(
       false,
     );
@@ -319,17 +324,20 @@ describe("controller", () => {
     h.remote.put("a", "A.md", "NOTE's older text");
     // The index counts the edit as synced: it reached the device's outbox before the rotation.
     const [file] = await h.local.list();
-    h.index.entries = [
-      {
-        id: "a",
-        path: "A.md",
-        revision: "gone",
-        digest: "gone",
-        hash: await sha256(edit),
-        mtime: file?.mtime ?? 0,
-        size: file?.size ?? 0,
-      },
-    ];
+    h.index.stored = {
+      epoch: 1,
+      entries: [
+        {
+          id: "a",
+          path: "A.md",
+          revision: "gone",
+          digest: "gone",
+          hash: await sha256(edit),
+          mtime: file?.mtime ?? 0,
+          size: file?.size ?? 0,
+        },
+      ],
+    };
     await h.controller.start();
     await h.controller.syncNow();
     expect(h.notices).toEqual([STRANDED]);
@@ -339,6 +347,54 @@ describe("controller", () => {
     );
     expect(h.local.text(copy ?? "")).toBe("edit the rotation stranded");
     h.controller.close();
+  });
+
+  test("an index from an older key than the pin found at opening is never trusted", async () => {
+    for (const epoch of [0, 1]) {
+      const h = await harness();
+      const edit = "an edit that may never have left";
+      h.local.put("A.md", edit);
+      h.remote.put("a", "A.md", "NOTE's text");
+      const [file] = await h.local.list();
+      const entry = {
+        id: "a",
+        path: "A.md",
+        revision: "gone",
+        digest: "gone",
+        hash: await sha256(edit),
+        mtime: file?.mtime ?? 0,
+        size: file?.size ?? 0,
+      };
+      h.index.stored = { epoch, entries: [entry] };
+      h.device.state.pull = false;
+      await h.controller.start();
+      await Bun.sleep(5);
+      // Written before any read, so an open that ends here still leaves it untrusted.
+      expect(h.index.stored).toEqual({
+        epoch: 1,
+        entries: [
+          epoch === 1
+            ? entry
+            : {
+                ...entry,
+                hash: "",
+                revision: "",
+                digest: "",
+                mtime: 0,
+                size: 0,
+              },
+        ],
+      });
+      expect(h.notices).toEqual(epoch === 1 ? [] : [STRANDED]);
+      h.device.state.pull = true;
+      await h.controller.syncNow();
+      const texts = [...h.local.files.keys()].map((path) => h.local.text(path));
+      // At the same epoch the index is right that the edit was synced, so NOTE's text is newer.
+      expect(texts.sort()).toEqual(
+        epoch === 1 ? ["NOTE's text"] : ["NOTE's text", edit],
+      );
+      h.controller.close();
+    }
   });
 
   test("a link whose key went missing stops with Unlink as the way out", async () => {
@@ -731,7 +787,7 @@ function linkedVault(local: MemoryVault, opens: (() => DeviceVault)[]) {
   void custody.credentials.write(credentialsOf("device-1"));
   void custody.checkpoints.write(checkpoint);
   custody.confirmAccount({ did });
-  const indexes = new Map<string, MemoryIndex>();
+  const indexes = new Map<string, MemoryIndexStore>();
   const controller = new SyncController({
     custody,
     device: {
@@ -758,7 +814,7 @@ function linkedVault(local: MemoryVault, opens: (() => DeviceVault)[]) {
     updatesLinks: () => true,
     indexFor: (...key: unknown[]) => {
       const name = JSON.stringify(key);
-      const index = indexes.get(name) ?? new MemoryIndex();
+      const index = indexes.get(name) ?? new MemoryIndexStore();
       indexes.set(name, index);
       return index;
     },
@@ -857,6 +913,6 @@ describe("controller: linking again", () => {
     await syncing;
     await Bun.sleep(5);
     expect(controller.phase.kind).toBe("unlinked");
-    expect([...indexes.values()].flatMap((index) => index.entries)).toEqual([]);
+    expect([...indexes.values()].filter((index) => index.stored)).toEqual([]);
   });
 });

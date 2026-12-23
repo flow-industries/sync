@@ -17,9 +17,8 @@ import {
   type LocalVault,
   type RoundResult,
   SyncEngine,
-  type SyncIndex,
 } from "./engine";
-import type { IndexKey } from "./index-store";
+import type { IndexKey, IndexStore } from "./index-store";
 
 /** The device client calls the controller makes. */
 export interface DeviceClient {
@@ -61,7 +60,7 @@ export const REMOVED: Record<RemovalReason, string> = {
     "This vault's link couldn't be verified. Link it again, and remove the unverified entry under Access in NOTE.",
 };
 export const STRANDED =
-  "NOTE's key changed while edits from this vault were still waiting to sync. Nothing is overwritten this time: where NOTE has different text, this vault's is kept as a conflict copy beside it.";
+  "NOTE's key changed while edits from this vault may still have been waiting to sync. Nothing is overwritten: where NOTE has different text, this vault's is kept as a conflict copy beside it.";
 export const LOCKED_ELSEWHERE =
   "This vault is already syncing in another Obsidian window.";
 export const ALREADY_LINKED =
@@ -84,7 +83,7 @@ export interface ControllerOptions {
   /** Whether Obsidian rewrites links as it renames a file ("Automatically update internal links"). */
   updatesLinks: () => boolean;
   /** The index of one linked device: a new link never plans against another device's base. */
-  indexFor: (key: IndexKey) => SyncIndex;
+  indexFor: (key: IndexKey) => IndexStore;
   /** Deletes every index this Obsidian vault holds, for every device it was linked as. */
   forgetIndexes: () => Promise<void>;
   /**
@@ -455,6 +454,9 @@ export class SyncController {
       if (!release)
         return this.set({ kind: "stopped", message: LOCKED_ELSEWHERE });
       this.release = release;
+      // Read before opening, which moves the pin to the notepad's current key epoch.
+      const pinned = await custody.checkpoints.read();
+      if (!this.live(generation)) return;
       const unlocking = device.openDeviceVault(seed, this.deviceOptions());
       this.unlocking = unlocking;
       const vault = await unlocking;
@@ -469,15 +471,18 @@ export class SyncController {
         vault: checkpoint.vault,
         deviceId: credentials.deviceId,
       });
+      const { epoch } = checkpoint;
       const forgets = this.forgets;
+      const stored = await index.load();
       const engine = new SyncEngine({
         local: this.options.local,
         remote: vault,
         // An engine still finishing a write after an unlink or removal saves nothing: its index is gone, and must stay gone.
         index: {
-          load: () => index.load(),
-          save: (entries) =>
-            forgets === this.forgets ? index.save(entries) : Promise.resolve(),
+          load: async () => stored?.entries ?? [],
+          save: async (entries) => {
+            if (forgets === this.forgets) await index.save({ epoch, entries });
+          },
         },
         configDir: this.options.configDir,
         confirmDeletions: this.options.confirmDeletions,
@@ -486,9 +491,14 @@ export class SyncController {
       });
       await engine.load();
       if (!this.live(generation)) return;
-      if (vault.stranded) {
-        engine.rebase();
+      if (vault.stranded || (stored && stored.epoch !== pinned?.epoch)) {
+        // Either edits were left under the old key now, or an earlier open moved the pin and ended before it could tell.
+        await engine.rebase();
+        if (!this.live(generation)) return;
         this.options.notify(STRANDED);
+      } else if (stored && stored.epoch !== epoch) {
+        await index.save({ epoch, entries: stored.entries });
+        if (!this.live(generation)) return;
       }
       this.engine = engine;
       this.unsubscribe.push(

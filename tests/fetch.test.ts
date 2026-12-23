@@ -140,7 +140,7 @@ describe("the sync index", () => {
   test("persists in its own IndexedDB database", async () => {
     const factory = new IDBFactory();
     const index = new IndexedDbIndex("flow-note-sync:test", factory);
-    expect(await index.load()).toEqual([]);
+    expect(await index.load()).toBeNull();
     const entry = {
       id: "a",
       path: "A.md",
@@ -150,10 +150,10 @@ describe("the sync index", () => {
       mtime: 1,
       size: 2,
     };
-    await index.save([entry]);
+    await index.save({ epoch: 3, entries: [entry] });
     expect(
       await new IndexedDbIndex("flow-note-sync:test", factory).load(),
-    ).toEqual([entry]);
+    ).toEqual({ epoch: 3, entries: [entry] });
   });
 
   test("is one database per linked device, and forgetting deletes only this vault's", async () => {
@@ -169,7 +169,7 @@ describe("the sync index", () => {
       other,
       "flow-note-sync:aaaaaaaaaaaaaaaa:did:plc:x:v",
     ])
-      await new IndexedDbIndex(name, factory).save([]);
+      await new IndexedDbIndex(name, factory).save({ epoch: 1, entries: [] });
     await deleteIndexes("aaaaaaaaaaaaaaaa", factory);
     expect((await factory.databases()).map((db) => db.name)).toEqual([other]);
   });

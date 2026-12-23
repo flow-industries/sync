@@ -8,6 +8,7 @@ import type {
   SyncIndex,
   WriteOptions,
 } from "../src/engine";
+import type { IndexStore, StoredIndex } from "../src/index-store";
 import { isNotePath, pathKey } from "../src/paths";
 import type { Body, Entry } from "../src/plan";
 
@@ -240,6 +241,17 @@ export class MemoryRemote implements RemoteVault {
   }
 }
 
+/** One linked device's index, as it survives a restart. */
+export class MemoryIndexStore implements IndexStore {
+  stored: StoredIndex | null = null;
+  async load() {
+    return structuredClone(this.stored);
+  }
+  async save(index: StoredIndex) {
+    this.stored = structuredClone(index);
+  }
+}
+
 export class MemoryIndex implements SyncIndex {
   entries: Entry[] = [];
   async load() {
@@ -247,8 +259,5 @@ export class MemoryIndex implements SyncIndex {
   }
   async save(entries: Entry[]) {
     this.entries = structuredClone(entries);
-  }
-  async clear() {
-    this.entries = [];
   }
 }

@@ -16,7 +16,7 @@ import {
   TEST_DID,
   TEST_HOST,
 } from "@flow-industries/seal/testing";
-import { KEPT, REMOVED, SyncController } from "../src/controller";
+import { KEPT, REMOVED, STRANDED, SyncController } from "../src/controller";
 import { Custody, type SecretBackend } from "../src/custody";
 import {
   CONNECTION_FAILED,
@@ -37,8 +37,9 @@ import {
   type TrustLoss,
   unlinkDevice,
 } from "../src/device";
-import { type Deletions, SyncEngine, type SyncIndex } from "../src/engine";
-import { MemoryIndex, MemoryVault } from "./fakes";
+import { type Deletions, SyncEngine } from "../src/engine";
+import { MemoryIndex, MemoryIndexStore, MemoryVault } from "./fakes";
+import { rekey } from "./rekey";
 import { startOver } from "./start-over";
 
 /**
@@ -60,7 +61,7 @@ function obsidian(note: FakeNote, name: string) {
   const links = { updated: true };
   const secrets = new Secrets();
   const custody = new Custody(secrets, `${name}0000000000`);
-  const indexes = new Map<string, SyncIndex>();
+  const indexes = new Map<string, MemoryIndexStore>();
   const prompts: LinkPrompt[] = [];
   const losses: TrustLoss[] = [];
   const notices: string[] = [];
@@ -69,7 +70,10 @@ function obsidian(note: FakeNote, name: string) {
   /** While down, no request gets an answer; `answer` stands in for one server's answer, so a test can refuse or garble it. */
   const network: {
     down: boolean;
-    answer?: (url: URL, init: RequestInit) => Response | undefined;
+    answer?: (
+      url: URL,
+      init: RequestInit,
+    ) => Response | Promise<Response> | undefined;
   } = { down: false };
   const controller: SyncController = new SyncController({
     custody,
@@ -94,7 +98,7 @@ function obsidian(note: FakeNote, name: string) {
     updatesLinks: () => links.updated,
     indexFor: (key) => {
       const name = JSON.stringify(key);
-      const index = indexes.get(name) ?? new MemoryIndex();
+      const index = indexes.get(name) ?? new MemoryIndexStore();
       indexes.set(name, index);
       return index;
     },
@@ -758,6 +762,88 @@ describe("links in another note across renames made in Obsidian", () => {
     expect(vault.local.text("Beta.md")).toBe("alpha");
     expect(vault.local.text("Alpha.md")).toBe("beta");
     expect(vault.local.text("Index.md")).toBe("first [[Beta]] then [[Alpha]]");
+  }, 60_000);
+});
+
+/**
+ * Removing any other device gives the notepad a new key, and this device a
+ * fresh local database: an edit that only reached the old one is left there.
+ * The index must not count it as synced, however the opens after that end.
+ */
+describe("an edit still waiting when the notepad's key changed", () => {
+  const typed = "typed here, never sent";
+  async function waiting(name: string) {
+    const note = kit.fakeNote();
+    const admin = await kit.adminBrowser(note);
+    const vault = obsidian(note, name);
+    opened.push(vault);
+    vault.local.put("Plan.md", "old text");
+    vault.local.put("Quiet.md", "never edited");
+    await link((prompt) => kit.approveLink(admin, prompt), vault);
+    await vault.controller.confirm();
+    await vault.controller.syncNow();
+    note.setConnected(false);
+    vault.local.put("Plan.md", typed);
+    await vault.controller.syncNow();
+    vault.controller.close();
+    await rekey(admin);
+    note.setConnected(true);
+    return vault;
+  }
+  async function expectKept(vault: Obsidian) {
+    await vault.controller.start();
+    await vault.controller.syncNow();
+    await vault.controller.syncNow();
+    expect(vault.controller.phase).toEqual({ kind: "open", status: SYNCED });
+    const files = [...vault.local.files.keys()].map((path) => [
+      path.replace(/ conflict [0-9a-f]{8}/u, " conflict"),
+      vault.local.text(path),
+    ]);
+    expect(Object.fromEntries(files)).toEqual({
+      "Plan.md": "old text",
+      "Plan conflict.md": typed,
+      "Quiet.md": "never edited",
+    });
+    expect(files.length).toBe(3);
+    expect(vault.local.trashed).toEqual([]);
+    expect(vault.notices).toContain(STRANDED);
+  }
+
+  test("is kept as a conflict copy", async () => {
+    await expectKept(await waiting("a1a1a1"));
+  }, 60_000);
+
+  test("is kept when the first open under the new key never reads the notepad", async () => {
+    const vault = await waiting("b1b1b1");
+    vault.network.answer = (url) =>
+      url.pathname.endsWith("getBlob")
+        ? Promise.reject(new TypeError("Failed to fetch"))
+        : undefined;
+    for (let open = 0; open < 2; open++) {
+      await vault.controller.start();
+      await vault.controller.syncNow();
+      expect(vault.local.text("Plan.md")).toBe(typed);
+      vault.controller.close();
+    }
+    vault.network.answer = undefined;
+    await expectKept(vault);
+  }, 60_000);
+
+  test("is kept when that open ends as soon as it saved the new key's pin", async () => {
+    const vault = await waiting("c1c1c1");
+    const { set } = vault.secrets;
+    let pins = 0;
+    vault.secrets.set = (id, value) => {
+      set(id, value);
+      if (!id.endsWith("-pin")) return;
+      pins++;
+      vault.controller.close();
+    };
+    await vault.controller.start();
+    expect(pins).toBe(1);
+    expect(vault.controller.phase.kind).not.toBe("open");
+    vault.secrets.set = set;
+    await expectKept(vault);
   }, 60_000);
 });
 
