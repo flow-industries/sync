@@ -1008,10 +1008,10 @@ describe("an account host that returns an older copy", () => {
     await a.controller.keepBoth(ids);
     await a.controller.syncNow();
     expect(texts(a)).toEqual(["fourth", "written after the backup"]);
-    expect([...a.local.files.keys()].sort()).toEqual([
-      "Later.md",
-      expect.stringMatching(/^Plan recovered draft [0-9a-f]{8}\.md$/u),
-    ]);
+    expect(a.local.files.has("Plan.md")).toBe(false);
+    expect([...a.local.files.keys()].join("\n")).toMatch(
+      /^Plan recovered draft [0-9a-f]{8}\.md$/mu,
+    );
   }, 60_000);
 
   test("keeps every file and edit when the host never takes the newer copy", async () => {

@@ -209,7 +209,12 @@ export class SyncController {
   async keepBoth(shown: readonly string[]) {
     const { vault, engine } = this;
     if (!vault || !engine || !this.ready) return;
-    if (`${[...vault.undecided()].sort()}` !== `${[...shown].sort()}`) return;
+    const waiting = vault.undecided();
+    if (
+      waiting.length !== shown.length ||
+      !waiting.every((id) => shown.includes(id))
+    )
+      return;
     await vault.keepBoth().catch(() => {});
     engine.remoteChanged();
     await this.round();
