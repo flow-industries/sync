@@ -10,6 +10,7 @@ import {
   SYNC_RATE_LIMITED,
   SYNC_RECONNECT_REQUIRED,
   SYNC_TOO_LARGE,
+  SYNC_UNDECIDED,
   SYNCED,
   type SyncListener,
 } from "@flow-industries/seal";
@@ -47,10 +48,12 @@ import {
   OUTDATED,
   RATE_LIMITED,
   REFUSED,
+  RESTORED,
   SIGN_IN_AGAIN,
   statusWords,
   TOO_LARGE,
   UNAVAILABLE,
+  UNDECIDED,
   UNREADABLE,
 } from "../src/device";
 import { sha256 } from "../src/hash";
@@ -95,6 +98,8 @@ function deviceVault(
     syncs: 0,
     unreadable: 0,
     discarded: 0,
+    restoredAt: undefined as number | undefined,
+    undecided: [] as string[],
     /** What its syncs publish when they read the vault. */
     status: SYNCED as Parameters<SyncListener>[0],
     /** A status from one of the device's own syncs, as its schedule runs them. */
@@ -124,6 +129,9 @@ function deviceVault(
       return { read: state.pull, unreadable: state.unreadable };
     },
     unreadable: () => state.unreadable,
+    restoredAt: () => state.restoredAt,
+    undecided: () => state.undecided,
+    keepBoth: async () => ({ read: true, unreadable: 0 }),
     subscribe: (listener) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -607,6 +615,31 @@ describe("controller", () => {
     }
   });
 
+  test("putting newer files back is told once each time it happens", async () => {
+    const h = await harness();
+    await h.controller.start();
+    await h.controller.syncNow();
+    for (const at of [1, 1, 2]) {
+      h.device.state.restoredAt = at;
+      h.device.state.emit(SYNCED);
+    }
+    expect(h.notices).toEqual([RESTORED, RESTORED]);
+    h.controller.close();
+  });
+
+  test("files the device can't decide about are named by where they are here, and counted when they have no file", async () => {
+    const h = await harness();
+    h.remote.put("a", "A.md", "text");
+    await h.controller.start();
+    await h.controller.syncNow();
+    expect(h.controller.undecided()).toEqual({ count: 0, paths: [] });
+    h.device.state.undecided = ["a", "a folder"];
+    for (let time = 0; time < 2; time++) h.device.state.emit(SYNC_UNDECIDED);
+    expect(h.controller.undecided()).toEqual({ count: 2, paths: ["A.md"] });
+    expect(h.notices).toEqual([`${UNDECIDED} ${KEPT}`]);
+    h.controller.close();
+  });
+
   test("a vault that locks again right after it reopened stops instead of looping", async () => {
     const h = await harness();
     h.local.put("Here.md", "local");
@@ -869,6 +902,9 @@ function deviceOver(
       return { read: true, unreadable: 0 };
     },
     unreadable: () => 0,
+    restoredAt: () => undefined,
+    undecided: () => [],
+    keepBoth: async () => ({ read: true, unreadable: 0 }),
     subscribe: (listener) => {
       listeners.add(listener);
       return () => listeners.delete(listener);

@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   SYNC_CONNECTION_FAILED,
+  SYNC_OLDER_COPY,
   SYNC_RECONNECT_REQUIRED,
+  SYNC_UNDECIDED,
 } from "@flow-industries/seal";
 import * as kit from "@flow-industries/seal/internal/testing/kit";
 import {
@@ -29,12 +31,15 @@ import {
   type LinkPrompt,
   linkDevice,
   type NoteFetch,
+  OLDER_COPY,
   openDeviceVault,
+  RESTORED,
   SIGN_IN_AGAIN,
   SYNC_LOCKED,
   SYNCED,
   statusWords,
   type TrustLoss,
+  UNDECIDED,
   unlinkDevice,
 } from "../src/device";
 import { type Deletions, SyncEngine } from "../src/engine";
@@ -853,6 +858,121 @@ describe("an edit still waiting when the notepad's key changed", () => {
     expect(vault.controller.phase.kind).not.toBe("open");
     vault.secrets.set = set;
     await expectKept(vault);
+  }, 60_000);
+});
+
+describe("an account host that returns an older copy", () => {
+  /** Puts an earlier record back, as a host restored from a backup would. */
+  const restore = (note: FakeNote, backup: unknown) =>
+    void Object.assign(
+      (note as kit.FakeNote).record() ?? {},
+      structuredClone(backup),
+    );
+  async function edited(name: string) {
+    const note = kit.fakeNote();
+    const admin = await kit.adminBrowser(note);
+    const a = obsidian(note, `${name}a`);
+    const b = obsidian(note, `${name}b`);
+    opened.push(a, b);
+    a.local.put("Plan.md", "first");
+    for (const vault of [a, b]) {
+      await link((prompt) => kit.approveLink(admin, prompt), vault);
+      await vault.controller.confirm();
+      await vault.controller.syncNow();
+      vault.controller.close();
+    }
+    const backup = structuredClone(note.record());
+    await a.turn(async () => {
+      for (const text of ["second", "third", "fourth"]) {
+        a.local.put("Plan.md", text);
+        a.local.put("Later.md", "written after the backup");
+        await a.controller.syncNow();
+      }
+    });
+    return { note, a, b, backup };
+  }
+  const texts = (vault: Obsidian) =>
+    [...vault.local.files.keys()].map((path) => vault.local.text(path)).sort();
+
+  test("changes no file here, gets the newer versions back and is told once", async () => {
+    const { note, a, b, backup } = await edited("a7a7a");
+    const before = structuredClone([...a.local.files]);
+    restore(note, backup);
+    await a.turn();
+    expect([...a.local.files]).toEqual(before);
+    expect(a.local.trashed).toEqual([]);
+    expect(a.asked).toEqual([]);
+    expect(a.notices).toEqual([RESTORED]);
+    expect(a.controller.phase).toEqual({ kind: "open", status: SYNCED });
+    await b.turn();
+    expect(texts(b)).toEqual(["fourth", "written after the backup"]);
+  }, 60_000);
+
+  test("holds a file it can't place until the person keeps both, and syncs the rest", async () => {
+    const { note, a, b, backup } = await edited("b7b7b");
+    restore(note, backup);
+    await b.turn(async () => {
+      b.local.put("Plan.md", "written on the older copy");
+      await b.controller.syncNow();
+    });
+    await a.controller.start();
+    await a.controller.syncNow();
+    a.local.put("New.md", "still syncs");
+    await a.controller.syncNow();
+    expect(a.controller.phase).toEqual({
+      kind: "open",
+      status: SYNC_UNDECIDED,
+    });
+    expect(a.controller.undecided()).toEqual({ count: 1, paths: ["Plan.md"] });
+    expect(a.notices.filter((said) => said.startsWith(UNDECIDED))).toHaveLength(
+      1,
+    );
+    expect(a.local.text("Plan.md")).toBe("fourth");
+    expect(a.local.files.size).toBe(3);
+    await a.controller.keepBoth();
+    await a.controller.syncNow();
+    expect(a.controller.phase).toEqual({ kind: "open", status: SYNCED });
+    expect(a.controller.undecided().count).toBe(0);
+    expect(a.local.text("Plan.md")).toBe("fourth");
+    const both = [
+      "fourth",
+      "still syncs",
+      "written after the backup",
+      "written on the older copy",
+    ];
+    expect(texts(a)).toEqual(both);
+    expect(a.local.trashed).toEqual([]);
+    a.controller.close();
+    await b.turn();
+    expect(texts(b)).toEqual(both);
+    expect(b.local.trashed).toEqual([]);
+  }, 60_000);
+
+  test("keeps every file and edit when the host never takes the newer copy", async () => {
+    const { note, a, backup } = await edited("c7c7c");
+    restore(note, backup);
+    a.network.answer = (url, init) => {
+      const answer = note.fetch(url.href, init);
+      return url.pathname.startsWith("/api/vault/")
+        ? answer.then((response) => {
+            if (url.pathname.endsWith("/record")) restore(note, backup);
+            return response;
+          })
+        : answer;
+    };
+    await a.controller.start();
+    for (let round = 0; round < 4; round++) await a.controller.syncNow();
+    a.local.put("Plan.md", "fifth");
+    await a.controller.syncNow();
+    expect(a.controller.phase).toEqual({
+      kind: "open",
+      status: SYNC_OLDER_COPY,
+    });
+    expect(texts(a)).toEqual(["fifth", "written after the backup"]);
+    expect(a.local.trashed).toEqual([]);
+    expect(
+      a.notices.filter((said) => said.startsWith(OLDER_COPY)),
+    ).toHaveLength(1);
   }, 60_000);
 });
 

@@ -329,6 +329,14 @@ export class SyncEngine {
     return round;
   }
 
+  /** Where the synced files with these ids are here; an id of anything else, such as a folder, is left out. */
+  pathsOf(ids: readonly string[]): string[] {
+    return ids.flatMap((id) => {
+      const entry = this.entries.get(id);
+      return entry ? [entry.moved ?? entry.path] : [];
+    });
+  }
+
   /** Asks again about deletions the person declined before. */
   reconsiderDeletions() {
     this.declined.clear();

@@ -10,6 +10,7 @@ import {
   type LinkOptions,
   type LinkPrompt,
   type NoteFetch,
+  RESTORED,
   SYNCED,
   type TrustLoss,
 } from "./device";
@@ -171,6 +172,8 @@ export class SyncController {
   private told: string | null = null;
   /** The last thing sync asked the person to do, so it's said once until a sync goes through. */
   private asked: string | null = null;
+  /** When the device last put newer files back over an older copy, so each time is told once. */
+  private restoredAt: number | undefined;
   /** The vault was opened again after its sync locked, and no sync has read it since. */
   private relocked = false;
   /** Bumped by every `forget`, so an engine opened before it never saves into an index it deleted. */
@@ -190,6 +193,21 @@ export class SyncController {
   /** The account host's own words for the refusal the last sync met, when it gave any. */
   refusalDetail(): string | undefined {
     return this.vault?.refusalDetail();
+  }
+
+  /** The files that wait because the account's host has a version that may be older or newer; `count` includes any this vault has no file for. */
+  undecided(): { count: number; paths: string[] } {
+    const ids = this.vault?.undecided() ?? [];
+    return { count: ids.length, paths: this.engine?.pathsOf(ids) ?? [] };
+  }
+
+  /** The person's choice for `undecided` files: the host's version of each arrives as a copy beside this vault's. */
+  async keepBoth() {
+    const { vault, engine } = this;
+    if (!vault || !engine || !this.ready) return;
+    await vault.keepBoth().catch(() => {});
+    engine.remoteChanged();
+    await this.round();
   }
 
   /** Whether anything of a link is stored, which Unlink then clears. */
@@ -569,6 +587,10 @@ export class SyncController {
     }
     if (this.options.device.followsRead(status)) this.relocked = false;
     if (status === SYNCED) this.asked = null;
+    const restoredAt = this.vault?.restoredAt();
+    if (restoredAt && restoredAt !== this.restoredAt)
+      this.options.notify(RESTORED);
+    this.restoredAt = restoredAt;
     const action = actionNeeded(status);
     if (action && action !== this.asked) {
       this.asked = action;
