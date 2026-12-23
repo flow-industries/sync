@@ -868,13 +868,14 @@ describe("an account host that returns an older copy", () => {
       (note as kit.FakeNote).record() ?? {},
       structuredClone(backup),
     );
-  async function edited(name: string) {
+  async function edited(name: string, files: Record<string, Uint8Array> = {}) {
     const note = kit.fakeNote();
     const admin = await kit.adminBrowser(note);
     const a = obsidian(note, `${name}a`);
     const b = obsidian(note, `${name}b`);
     opened.push(a, b);
     a.local.put("Plan.md", "first");
+    for (const [path, body] of Object.entries(files)) a.local.put(path, body);
     for (const vault of [a, b]) {
       await link((prompt) => kit.approveLink(admin, prompt), vault);
       await vault.controller.confirm();
@@ -973,6 +974,35 @@ describe("an account host that returns an older copy", () => {
     ]);
     expect(a.local.trashed).toEqual([]);
     expect(a.controller.phase).toEqual({ kind: "open", status: SYNCED });
+  }, 60_000);
+
+  test("keeps the extension of an attachment kept twice, so Obsidian still opens it", async () => {
+    const { note, a, b, backup } = await edited("a8a8a", {
+      "img/pic.png": new Uint8Array([1]),
+    });
+    await a.turn(async () => {
+      for (const byte of [2, 3, 4]) {
+        a.local.put("img/pic.png", new Uint8Array([byte]));
+        await a.controller.syncNow();
+      }
+    });
+    restore(note, backup);
+    await b.turn(async () => {
+      b.local.put("img/pic.png", new Uint8Array([9]));
+      await b.controller.syncNow();
+    });
+    await a.controller.start();
+    await a.controller.syncNow();
+    const { ids, paths } = a.controller.undecided();
+    expect(paths).toEqual(["img/pic.png"]);
+    await a.controller.keepBoth(ids);
+    await a.controller.syncNow();
+    expect(a.local.files.get("img/pic.png")?.body).toEqual(new Uint8Array([4]));
+    const copy = [...a.local.files.keys()].find((path) =>
+      path.startsWith("img/pic conflict "),
+    );
+    expect(copy).toMatch(/^img\/pic conflict [0-9a-f]{8}\.png$/u);
+    expect(a.local.files.get(copy ?? "")?.body).toEqual(new Uint8Array([9]));
   }, 60_000);
 
   test("replaces and trashes nothing when the notepad's key changed too", async () => {
