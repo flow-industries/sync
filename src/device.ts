@@ -7,9 +7,11 @@ import {
   SYNC_BUSY,
   SYNC_CONNECTION_FAILED,
   SYNC_HOST_SIZE,
+  SYNC_OLDER_COPY,
   SYNC_QUOTA_REACHED,
   SYNC_RECONNECT_REQUIRED,
   SYNC_TOO_LARGE,
+  SYNC_UNDECIDED,
   SYNCED,
 } from "@flow-industries/seal";
 
@@ -51,6 +53,8 @@ export const isStaleWrite = (error: unknown) =>
 export const followsRead = (status: string): boolean =>
   status === SYNCED ||
   status === SYNC_RECONNECT_REQUIRED ||
+  status === SYNC_UNDECIDED ||
+  status === SYNC_OLDER_COPY ||
   parseSyncBackoff(status) !== undefined;
 
 export const CONNECTION_FAILED =
@@ -158,6 +162,14 @@ const STATUS_WORDS = new Map<string, string>([
     SYNC_RECONNECT_REQUIRED,
     "Open NOTE in your browser and sign in again; changes are kept until then",
   ],
+  [
+    SYNC_UNDECIDED,
+    "Can't tell which version of some files is newer; choose in this plugin's settings",
+  ],
+  [
+    SYNC_OLDER_COPY,
+    "Your account's host keeps returning an older copy; changes are kept here",
+  ],
 ]);
 /** What the status bar says for a device status. One the device retries on its own reads as a wait. */
 export const statusWords = (status: string): string =>
@@ -167,9 +179,18 @@ export const statusWords = (status: string): string =>
 export const needsSignIn = (status: string) =>
   status === SYNC_RECONNECT_REQUIRED;
 
-/** What the person has to do before sync can go on, for a status that waiting alone won't clear. */
+export const RESTORED =
+  "Your account's host returned an older copy of your notepad. This vault put its newer files back.";
+export const UNDECIDED =
+  "Your account's host returned different versions of some files, and this vault can't tell which is newer. Those files wait; everything else syncs. Keep both versions in this plugin's settings.";
+export const OLDER_COPY =
+  "Your account's host keeps returning an older copy of your notepad, so saving to it has stopped. Sync goes on once the host returns another copy, or tries again when Obsidian restarts.";
+
+/** What to tell the person about a status that waiting alone may not clear: what to do, or what sync waits for. */
 export function actionNeeded(status: string): string | undefined {
   if (needsSignIn(status)) return SIGN_IN_AGAIN;
+  if (status === SYNC_UNDECIDED) return UNDECIDED;
+  if (status === SYNC_OLDER_COPY) return OLDER_COPY;
   switch (parseSyncBackoff(status)?.refusal) {
     case SYNC_QUOTA_REACHED:
       return HOST_FULL;

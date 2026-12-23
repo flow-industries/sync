@@ -101,6 +101,29 @@ export class NoteSyncSettingTab extends PluginSettingTab {
             .setCta()
             .onClick(() => window.open(NOTE_HOST)),
         );
+    const undecided = controller.undecided();
+    if (undecided.ids.length) {
+      const { ids, paths } = undecided;
+      const shown = paths.slice(0, 5).join(", ");
+      const more = ids.length - Math.min(paths.length, 5);
+      const files = [shown, more ? `${more} more` : ""]
+        .filter(Boolean)
+        .join(" and ");
+      new Setting(containerEl)
+        .setName("Two versions of some files")
+        .setDesc(
+          `Your account's host returned a version this vault can't tell is older or newer than its own. Waiting: ${files}. Keeping both leaves this vault's version in place and adds the host's as a copy beside it. Where the host's version is a deletion, this vault's file goes to the trash and its content is kept in a new file beside it, named "recovered draft".`,
+        )
+        .addButton((button) =>
+          button
+            .setButtonText("Keep both")
+            .setCta()
+            .onClick(async () => {
+              await controller.keepBoth(ids);
+              this.display();
+            }),
+        );
+    }
     if (linked) {
       new Setting(containerEl)
         .setName("Sync now")

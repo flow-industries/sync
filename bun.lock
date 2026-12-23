@@ -5,7 +5,7 @@
     "": {
       "name": "flow-note-sync",
       "dependencies": {
-        "@flow-industries/seal": "^0.5.0",
+        "@flow-industries/seal": "^0.5.1",
       },
       "devDependencies": {
         "@biomejs/biome": "2.5.8",
@@ -69,7 +69,7 @@
 
     "@flow-industries/lint": ["@flow-industries/lint@0.3.1", "", {}, "sha512-oKTw7fMCZBlshRixumpXrUJUmbJx3HqiGs72F43d920yy1fCtOuAjlnbY8SXBZZ7TnEibuYY2FVjAZcQSg6COQ=="],
 
-    "@flow-industries/seal": ["@flow-industries/seal@0.5.0", "", { "dependencies": { "@lezer/markdown": "1.8.0", "dexie": "^4.4.6", "fflate": "^0.8.3", "libsodium-wrappers-sumo": "0.8.4", "yaml": "^2.9.1", "zod": "^4.6.5" } }, "sha512-r1DjomhVH//3Y3SjmmPoRUvXy1XqNKjuGobNRYs7NXPVQQaEx5z7bwqmwIFrAkpliBsjcpwucfPsnP/kzafg1w=="],
+    "@flow-industries/seal": ["@flow-industries/seal@0.5.1", "", { "dependencies": { "@lezer/markdown": "1.8.0", "dexie": "^4.4.6", "fflate": "^0.8.3", "libsodium-wrappers-sumo": "0.8.4", "yaml": "^2.9.1", "zod": "^4.6.5" } }, "sha512-W1szw+UPANjhf4IQEtGEY/+P+H2zkrfqc/O+89DsLCJGPVxvcM+ssXuO47e897NGg5tqc2joZHGflt53funpBg=="],
 
     "@humanfs/core": ["@humanfs/core@0.19.2", "", { "dependencies": { "@humanfs/types": "^0.15.0" } }, "sha512-UhXNm+CFMWcbChXywFwkmhqjs3PRCmcSa/hfBgLIb7oQ5HNb1wS0icWsGtSAUNgefHeI+eBrA8I1fxmbHsGdvA=="],
 
