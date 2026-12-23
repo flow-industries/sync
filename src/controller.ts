@@ -37,7 +37,7 @@ export interface DeviceClient {
   ) => Promise<void>;
   /** The status the device's sync reports once it lost access and wiped its keys. */
   locked: string;
-  /** Whether the device publishes `status` only after a sync that read the vault. */
+  /** Whether the device publishes `status` only once one of its syncs has read the vault. */
   followsRead: (status: string) => boolean;
   /** Whether a write was refused because the item changed since it was read (`NoteChangedError`). */
   stale: (error: unknown) => boolean;
@@ -158,8 +158,6 @@ export class SyncController {
   /** Bumped by every `close`, so work started before it notices and stops. */
   private generation = 0;
   private ready = false;
-  /** Items the last read couldn't open, which are missing from the vault without being deleted. */
-  private unreadable = 0;
   private linking = false;
   /** The read in flight, so the statuses its own sync publishes don't start another. */
   private pulling: Promise<void> | null = null;
@@ -364,11 +362,9 @@ export class SyncController {
     // Started a tick later, so the statuses this sync publishes already see it running.
     const pulling: Promise<void> = Promise.resolve()
       .then(() => vault.sync())
-      .catch(() => ({ read: false, unreadable: 0 }))
-      .then(({ read, unreadable }) => {
-        if (!this.live(generation) || !read) return;
-        this.unreadable = unreadable;
-        this.ready = true;
+      .catch(() => ({ read: false }))
+      .then(({ read }) => {
+        if (read && this.live(generation)) this.ready = true;
       })
       .finally(() => {
         if (this.pulling === pulling) this.pulling = null;
@@ -519,7 +515,7 @@ export class SyncController {
         configDir: this.options.configDir,
         confirmDeletions: this.options.confirmDeletions,
         stale: device.stale,
-        unreadable: () => this.unreadable,
+        unreadable: () => vault.unreadable(),
       });
       await engine.load();
       if (!this.live(generation)) return;
@@ -528,6 +524,8 @@ export class SyncController {
         await engine.rebase();
         if (!this.live(generation)) return;
         this.options.notify(STRANDED);
+        // The saved index now has every file compared again, so the old copy isn't needed; one that stays is only reported at the next open.
+        void vault.stranded?.discard().catch(() => {});
       } else if (stored && stored.epoch !== epoch) {
         await index.save({ epoch, entries: stored.entries });
         if (!this.live(generation)) return;
@@ -579,6 +577,9 @@ export class SyncController {
     // The device syncs on its own schedule, backing off when refused: once one of its syncs has read the vault, one sync of ours learns so.
     if (!this.ready && !this.pulling && this.options.device.followsRead(status))
       void this.syncNow();
+    // Deletions held back while items were unreadable can go now, though nothing else may have changed.
+    if (this.ready && this.lastRound?.unreadable && !this.vault?.unreadable())
+      this.schedule(REMOTE_DEBOUNCE_MS);
     if (this.phase.kind === "open") this.set({ kind: "open", status });
   }
 
@@ -602,7 +603,7 @@ export class SyncController {
         failed: [{ path: "", error: messageOf(error) }],
         unsyncable: [],
         held: { local: 0, remote: 0 },
-        unreadable: this.unreadable,
+        unreadable: this.vault?.unreadable() ?? 0,
       };
       this.schedule(RETRY_MS);
     }

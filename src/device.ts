@@ -44,8 +44,8 @@ export const isStaleWrite = (error: unknown) =>
   error instanceof NoteChangedError;
 
 /**
- * Whether the device publishes `status` only after a sync that read the
- * vault: one that went through, or one whose save was refused. Reads are
+ * Whether the device publishes `status` only once one of its syncs has read
+ * the vault: one that went through, or one whose save was refused. Reads are
  * public, so a sign-in that ended or a limit can only refuse a save.
  */
 export const followsRead = (status: string): boolean =>

@@ -86,12 +86,15 @@ function deviceVault(
   remote: MemoryRemote,
   stranded = false,
   stopping: Promise<void> = Promise.resolve(),
+  hooks: { onDiscard?: () => Promise<void> } = {},
 ) {
   const listeners = new Set<SyncListener>();
   const state = {
     stopped: false,
     pull: true,
     syncs: 0,
+    unreadable: 0,
+    discarded: 0,
     /** What its syncs publish when they read the vault. */
     status: SYNCED as Parameters<SyncListener>[0],
     /** A status from one of the device's own syncs, as its schedule runs them. */
@@ -118,8 +121,9 @@ function deviceVault(
       state.syncs++;
       for (const listener of listeners)
         await listener(state.pull ? state.status : SYNC_PENDING);
-      return { read: state.pull, unreadable: 0 };
+      return { read: state.pull, unreadable: state.unreadable };
     },
+    unreadable: () => state.unreadable,
     subscribe: (listener) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -132,7 +136,14 @@ function deviceVault(
       return stopping;
     },
     ...(stranded && {
-      stranded: { count: 1, download: async () => new Blob() },
+      stranded: {
+        count: null,
+        download: async () => new Blob(),
+        discard: async () => {
+          state.discarded++;
+          await hooks.onDiscard?.();
+        },
+      },
     }),
   } as DeviceVault;
   return { vault, state };
@@ -164,7 +175,13 @@ async function harness(
   const local = new MemoryVault();
   const remote = new MemoryRemote();
   const index = new MemoryIndexStore();
-  const device = deviceVault(remote, options.stranded, options.stopping);
+  const indexAtDiscard: MemoryIndexStore["stored"][] = [];
+  const device = deviceVault(remote, options.stranded, options.stopping, {
+    onDiscard: async () => {
+      indexAtDiscard.push(structuredClone(index.stored));
+      throw new Error("The old database is still in use.");
+    },
+  });
   const forgotten: string[] = [];
   const notices: string[] = [];
   const ended: (DeviceCredentials | null)[] = [];
@@ -214,6 +231,7 @@ async function harness(
     local,
     remote,
     index,
+    indexAtDiscard,
     device,
     forgotten,
     notices,
@@ -352,6 +370,28 @@ describe("controller", () => {
       path.startsWith("A conflict "),
     );
     expect(h.local.text(copy ?? "")).toBe("edit the rotation stranded");
+    // The device's copy goes only once the index that forgets the old base is saved.
+    expect(h.device.state.discarded).toBe(1);
+    expect(h.indexAtDiscard[0]?.entries).toMatchObject([
+      { id: "a", hash: "", revision: "" },
+    ]);
+    h.controller.close();
+  });
+
+  test("a deletion held back by unreadable items goes through once the device's own sync reads them", async () => {
+    const h = await harness();
+    for (const name of ["A", "B"]) h.remote.put(name, `${name}.md`, name);
+    await h.controller.start();
+    await h.controller.syncNow();
+    h.device.state.unreadable = 1;
+    await h.remote.remove("A");
+    await h.controller.syncNow();
+    expect(h.controller.lastRound?.unreadable).toBe(1);
+    expect(h.local.trashed).toEqual([]);
+    h.device.state.unreadable = 0;
+    h.device.state.emit(SYNCED);
+    await Bun.sleep(700);
+    expect(h.local.trashed).toEqual(["A.md"]);
     h.controller.close();
   });
 
@@ -828,6 +868,7 @@ function deviceOver(
       for (const listener of listeners) await listener("Synced");
       return { read: true, unreadable: 0 };
     },
+    unreadable: () => 0,
     subscribe: (listener) => {
       listeners.add(listener);
       return () => listeners.delete(listener);

@@ -514,9 +514,11 @@ describe("answers that must never touch a file here", () => {
     const { vault } = linked;
     for (const [status, body, words] of [
       [400, { code: "INVALID_BODY" }, /tries again/u],
-      [403, { code: "RECONNECT_REQUIRED" }, /sign in again/u],
       [403, { code: "ACCESS_CHANGE_FORBIDDEN" }, /tries again/u],
       [408, { code: "UPLOAD_INCOMPLETE" }, /Connection failed/u],
+      // From here "sign in again" stands, whatever else fails, until the account's host answers a save.
+      [403, { code: "RECONNECT_REQUIRED" }, /sign in again/u],
+      [503, { code: "PDS_UNAVAILABLE" }, /sign in again/u],
       [409, { code: "ACCOUNT_CHANGED" }, /sign in again/u],
       [413, { code: "PROVIDER_LIMIT", reason: "quota" }, /full/u],
       [413, { code: "PROVIDER_LIMIT", reason: "size" }, /refuses files/u],
@@ -807,6 +809,13 @@ describe("an edit still waiting when the notepad's key changed", () => {
     expect(files.length).toBe(3);
     expect(vault.local.trashed).toEqual([]);
     expect(vault.notices).toContain(STRANDED);
+    // The old key's edits are discarded once kept, so later opens leave the files alone and say nothing.
+    vault.controller.close();
+    vault.notices.length = 0;
+    await vault.controller.start();
+    await vault.controller.syncNow();
+    expect(vault.notices).toEqual([]);
+    expect(vault.local.files.size).toBe(3);
   }
 
   test("is kept as a conflict copy", async () => {
