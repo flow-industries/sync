@@ -133,6 +133,7 @@ function obsidian(note: FakeNote, name: string) {
   return {
     local,
     links,
+    indexes,
     secrets,
     custody,
     controller,
@@ -858,6 +859,106 @@ describe("an edit still waiting when the notepad's key changed", () => {
     expect(vault.controller.phase.kind).not.toBe("open");
     vault.secrets.set = set;
     await expectKept(vault);
+  }, 60_000);
+});
+
+describe("a file deleted for good in NOTE", () => {
+  async function synced(name: string) {
+    const note = kit.fakeNote();
+    const admin = await kit.adminBrowser(note);
+    const vault = obsidian(note, name);
+    opened.push(vault);
+    vault.local.put("Gone.md", "synced");
+    vault.local.put("gone.png", new Uint8Array([1]));
+    vault.local.put("Kept.md", "stays");
+    await link((prompt) => kit.approveLink(admin, prompt), vault);
+    await vault.controller.confirm();
+    await vault.controller.syncNow();
+    expect(vault.controller.phase).toEqual({ kind: "open", status: SYNCED });
+    /** Deletes both files in NOTE, runs `trashed` while they are in its trash, then empties it. */
+    const deleteForGood = async (
+      trashed: () => Promise<void> = async () => {},
+    ) => {
+      const web = await kit.openAdminVault(admin);
+      await web.sync();
+      const ids = [...vault.indexes.values()]
+        .flatMap(({ stored }) => stored?.entries ?? [])
+        .filter(({ path }) => path !== "Kept.md")
+        .map(({ id }) => id);
+      expect(ids).toHaveLength(2);
+      for (const id of ids) await web.remove(id);
+      await web.sync();
+      await trashed();
+      await web.sync();
+      for (const id of ids) await web.permanentRemove(id);
+      await web.sync();
+      web.lock();
+    };
+    /** What NOTE holds, as a vault linked now receives it. */
+    const inNote = async () => {
+      const fresh = obsidian(note, `${name.slice(0, 5)}f`);
+      opened.push(fresh);
+      await link((prompt) => kit.approveLink(admin, prompt), fresh);
+      await fresh.controller.confirm();
+      await fresh.controller.syncNow();
+      return [...fresh.local.files.keys()].sort();
+    };
+    return { note, vault, deleteForGood, inNote };
+  }
+
+  for (const [when, name, closed] of [
+    ["while the plugin runs", "a9a9a9", false],
+    ["while Obsidian is closed", "b9b9b9", true],
+  ] as const)
+    test(`${when} goes to the trash here and is never sent back`, async () => {
+      const { vault, deleteForGood, inNote } = await synced(name);
+      if (closed) vault.controller.close();
+      await deleteForGood();
+      if (closed) await vault.controller.start();
+      for (let round = 0; round < 3; round++) await vault.controller.syncNow();
+      expect([...vault.local.files.keys()]).toEqual(["Kept.md"]);
+      expect(vault.local.trashed.sort()).toEqual(["Gone.md", "gone.png"]);
+      expect(await inNote()).toEqual(["Kept.md"]);
+      expect(vault.controller.phase).toEqual({ kind: "open", status: SYNCED });
+    }, 60_000);
+
+  test("already in the trash here, stays there", async () => {
+    const { vault, deleteForGood, inNote } = await synced("c9c9c9");
+    await deleteForGood(async () => {
+      await vault.controller.syncNow();
+      expect([...vault.local.files.keys()]).toEqual(["Kept.md"]);
+    });
+    for (let round = 0; round < 3; round++) await vault.controller.syncNow();
+    expect([...vault.local.files.keys()]).toEqual(["Kept.md"]);
+    expect(await inNote()).toEqual(["Kept.md"]);
+  }, 60_000);
+
+  test("keeps an edit made here that never reached NOTE", async () => {
+    for (const [name, queued] of [
+      ["d9d9d9", true],
+      ["e9e9e9", false],
+    ] as const) {
+      const { note, vault, deleteForGood, inNote } = await synced(name);
+      if (queued) {
+        note.setConnected(false);
+        vault.local.put("Gone.md", "edited, never sent");
+        await vault.controller.syncNow();
+        vault.controller.close();
+        note.setConnected(true);
+      } else {
+        vault.controller.close();
+        vault.local.put("Gone.md", "edited, never sent");
+      }
+      await deleteForGood();
+      await vault.controller.start();
+      for (let round = 0; round < 3; round++) await vault.controller.syncNow();
+      const paths = [...vault.local.files.keys()].sort();
+      expect(paths.map((path) => vault.local.text(path)).sort()).toEqual([
+        "edited, never sent",
+        "stays",
+      ]);
+      expect(await inNote()).toEqual(paths);
+    }
   }, 60_000);
 });
 
