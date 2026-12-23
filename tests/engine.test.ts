@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   type Deletions,
   MAX_ATTACHMENT_BYTES,
+  OPEN_HERE,
   SyncEngine,
 } from "../src/engine";
 import { isStale, MemoryIndex, MemoryRemote, MemoryVault } from "./fakes";
@@ -314,6 +315,54 @@ describe("engine: after the first sync", () => {
       new Uint8Array([2]),
     );
     expect(w.local.files.get(copy ?? "")?.body).toEqual(new Uint8Array([3]));
+  });
+
+  test("a file open in an editor waits for NOTE's edit until it closes, without piling up conflict copies", async () => {
+    const w = await setup();
+    w.local.put("Board.canvas", new Uint8Array([1]));
+    await settled(w);
+    const id = w.remote.byPath("Board.canvas")?.id ?? "";
+    const board = () => w.local.files.get("Board.canvas")?.body;
+    w.local.open.add("Board.canvas");
+    w.remote.put(id, "Board.canvas", new Uint8Array([2]));
+    w.engine.remoteChanged();
+    const waiting = await w.engine.run();
+    expect(waiting.failed).toEqual([
+      { path: "Board.canvas", error: OPEN_HERE },
+    ]);
+    expect(board()).toEqual(new Uint8Array([1]));
+    w.local.put("Board.canvas", new Uint8Array([3]));
+    for (let round = 0; round < 3; round++) await w.engine.run();
+    expect(board()).toEqual(new Uint8Array([3]));
+    expect(w.local.files.size).toBe(1);
+    expect(w.remote.byPath("Board.canvas")?.body).toEqual(new Uint8Array([2]));
+    w.local.open.clear();
+    await settled(w);
+    expect(board()).toEqual(new Uint8Array([2]));
+    const copies = [...w.local.files.keys()].filter((path) =>
+      path.startsWith("Board conflict "),
+    );
+    expect(copies).toHaveLength(1);
+    expect(w.local.files.get(copies[0] ?? "")?.body).toEqual(
+      new Uint8Array([3]),
+    );
+  });
+
+  test("a file open in an editor still sends its edits, and isn't trashed until it closes", async () => {
+    const w = await synced();
+    w.local.open.add("B.md");
+    w.local.put("B.md", "edited while open");
+    await settled(w);
+    const b = w.remote.byPath("B.md");
+    expect(b?.body).toBe("edited while open");
+    await w.remote.remove(b?.id ?? "");
+    w.engine.remoteChanged();
+    const waiting = await w.engine.run();
+    expect(waiting.failed).toEqual([{ path: "B.md", error: OPEN_HERE }]);
+    expect(w.local.text("B.md")).toBe("edited while open");
+    w.local.open.clear();
+    await settled(w);
+    expect(w.local.trashed).toEqual(["B.md"]);
   });
 
   test("a NOTE edit that lands between the read and the push becomes a conflict, never overwritten", async () => {

@@ -35,6 +35,8 @@ export interface LocalVault {
     expected: Uint8Array,
     next: Uint8Array,
   ): Promise<boolean>;
+  /** Whether an open editor may hold changes to the file it hasn't saved yet, which a write or a deletion would lose. */
+  editing(path: string): Promise<boolean>;
   /** Renames without rewriting links elsewhere; false when `to` is taken or `from` is gone. */
   move(from: string, to: string): Promise<boolean>;
   /** Moves the file to the trash Obsidian is set to use. */
@@ -155,6 +157,8 @@ const MASS_DELETION_CEILING = 50;
 /** NOTE imports files up to this size; a larger attachment stays on this device. */
 export const MAX_ATTACHMENT_BYTES = 32_000_000;
 const MAX_PASSES = 3;
+export const OPEN_HERE =
+  "Open here, perhaps with changes that aren't saved yet. NOTE's change waits until it's saved or closed.";
 
 const deletionsOf = (steps: readonly Step[]): Deletions => ({
   local: steps.filter((step) => step.kind === "delete-local").length,
@@ -597,8 +601,22 @@ export class SyncEngine {
       : this.options.local.readBinary(path);
   }
 
+  /** Whether applying `step` replaces or trashes a file someone may be editing here. */
+  private async editing(step: Step) {
+    const replaces =
+      step.kind === "delete-local" ||
+      (step.kind === "update" && step.content === "remote");
+    return (
+      replaces &&
+      step.local !== undefined &&
+      (await this.options.local.editing(step.local.path))
+    );
+  }
+
   private async apply(step: Step, result: RoundResult, aside = false) {
     try {
+      // Before anything of the step runs: a conflict copy made for a write that then can't happen would be made again every round.
+      if (await this.editing(step)) throw new Error(OPEN_HERE);
       if (step.kind === "forget") this.entries.delete(step.id);
       else if (step.kind === "delete-remote") {
         await this.options.remote.remove(step.id, baseOf(step.remote));

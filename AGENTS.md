@@ -13,6 +13,7 @@ FLOW NOTE Sync is an Obsidian community plugin (id `flow-note`). This repository
 - Rounds start only after a `sync()` since the vault opened reported `read: true`: never plan uploads or deletions against a notepad the device hasn't read.
 - Nothing syncs before the person confirms the linked account (`Custody.account()`).
 - Never trash or overwrite a local file because of an error, an empty answer or a changed account. Only a sync that read the notepad may plan deletions, a side that reads as empty always asks first, and every refusal, lock or unreadable answer leaves the files alone.
+- Never replace or trash a file an open editor may hold unsaved changes to. `obsidianVault` decides that: a Markdown editor by its text, any other editing view by being open.
 - A device whose sync locks opens again once to learn why. If it locks again before a sync has read the notepad, the controller stops instead of looping.
 - Rounds never call `sync()` after their writes: the device client spaces its uploads, since the account's host limits how many it takes a day. Only the person's own "Sync now" and the first read send at once.
 - `src/device.ts` holds the words for every refusal code and status. `WORDS` is typed over the device client's codes, so a new code fails the typecheck until it has words.

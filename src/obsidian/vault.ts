@@ -1,6 +1,12 @@
-import { type App, MarkdownView, normalizePath, Platform } from "obsidian";
+import {
+  type App,
+  EditableFileView,
+  MarkdownView,
+  normalizePath,
+  Platform,
+} from "obsidian";
 import type { SecretBackend } from "../custody";
-import type { LocalVault } from "../engine";
+import { type LocalVault, OPEN_HERE } from "../engine";
 import { sameBytes } from "../hash";
 import { parentOf, pathKey } from "../paths";
 
@@ -10,22 +16,46 @@ const arrayBufferOf = (bytes: Uint8Array) =>
     bytes.byteOffset + bytes.byteLength,
   ) as ArrayBuffer;
 
+/** Obsidian's own views that show a file without editing it. Every other view of a file counts as an editor. */
+const VIEWERS = new Set(["image", "pdf", "audio", "video"]);
+
+/** An editor's text and a file's compare by line, since the editor may hold other line endings than the file. */
+const sameText = (a: string, b: string) =>
+  a.replace(/\r\n?/gu, "\n") === b.replace(/\r\n?/gu, "\n");
+
 /** The Obsidian vault through its Vault API; renames never rewrite links, since NOTE already repaired them. */
 export function obsidianVault(app: App): LocalVault {
   const { vault, fileManager } = app;
   const fileAt = (path: string) => vault.getFileByPath(normalizePath(path));
   const free = async (path: string) =>
     !vault.getAbstractFileByPath(path) && !(await vault.adapter.exists(path));
-  /** An editor holding text it hasn't saved yet: writing under it could lose the typing. */
-  const unsaved = (path: string, disk: string) =>
-    app.workspace
-      .getLeavesOfType("markdown")
-      .some(
-        (leaf) =>
-          leaf.view instanceof MarkdownView &&
-          leaf.view.file?.path === path &&
-          leaf.view.getViewData() !== disk,
-      );
+  /**
+   * An open editor that may hold changes to this file it hasn't saved yet:
+   * writing under it could lose them. A Markdown view shows its text, and so
+   * does the editor of a note embedded in another view, such as a canvas
+   * card. Any other view that edits files, a canvas or another plugin's,
+   * can't be relied on to show a change still being made, so it holds the
+   * file for as long as it is open.
+   */
+  const unsaved = (path: string, disk: string) => {
+    const { activeEditor } = app.workspace;
+    if (
+      activeEditor?.editor &&
+      !(activeEditor instanceof MarkdownView) &&
+      activeEditor.file?.path === path &&
+      !sameText(activeEditor.editor.getValue(), disk)
+    )
+      return true;
+    let held = false;
+    app.workspace.iterateAllLeaves(({ view }) => {
+      if (!(view instanceof EditableFileView) || view.file?.path !== path)
+        return;
+      if (view instanceof MarkdownView)
+        held ||= !sameText(view.getViewData(), disk);
+      else held ||= !VIEWERS.has(view.getViewType());
+    });
+    return held;
+  };
   const ensureFolder = async (path: string) => {
     const folder = parentOf(path);
     if (folder && !vault.getAbstractFileByPath(folder))
@@ -61,7 +91,11 @@ export function obsidianVault(app: App): LocalVault {
       const file = fileAt(path);
       if (!file) return false;
       const current = new Uint8Array(await vault.readBinary(file));
-      if (!sameBytes(current, expected)) return false;
+      if (
+        !sameBytes(current, expected) ||
+        unsaved(file.path, new TextDecoder().decode(current))
+      )
+        return false;
       await vault.modifyBinary(file, arrayBufferOf(next));
       return true;
     },
@@ -76,6 +110,10 @@ export function obsidianVault(app: App): LocalVault {
       });
       return replaced;
     },
+    async editing(path) {
+      const file = fileAt(path);
+      return file !== null && unsaved(file.path, await vault.read(file));
+    },
     async move(from, to) {
       const file = fileAt(from);
       const target = normalizePath(to);
@@ -89,7 +127,7 @@ export function obsidianVault(app: App): LocalVault {
       const file = fileAt(path);
       if (!file) return;
       if (unsaved(file.path, await vault.read(file)))
-        throw new Error(`${path} has unsaved changes`);
+        throw new Error(OPEN_HERE);
       await fileManager.trashFile(file);
     },
   };

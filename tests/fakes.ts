@@ -21,6 +21,8 @@ export class MemoryVault implements LocalVault {
   files = new Map<string, { body: Body; mtime: number }>();
   trashed: string[] = [];
   beforeWrite?: (path: string) => void;
+  /** Files an open editor may hold unsaved changes to. */
+  open = new Set<string>();
   private clock = 1;
 
   put(path: string, body: Body) {
@@ -77,6 +79,9 @@ export class MemoryVault implements LocalVault {
       return false;
     this.put(path, next.slice());
     return true;
+  }
+  async editing(path: string) {
+    return this.open.has(path);
   }
   async move(from: string, to: string) {
     const file = this.files.get(from);
