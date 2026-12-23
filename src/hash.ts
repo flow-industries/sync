@@ -8,3 +8,6 @@ export async function sha256(body: string | Uint8Array): Promise<string> {
     byte.toString(16).padStart(2, "0"),
   ).join("");
 }
+
+export const sameBytes = (a: Uint8Array, b: Uint8Array) =>
+  a.length === b.length && a.every((byte, at) => byte === b[at]);

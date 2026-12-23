@@ -10,7 +10,7 @@ export default [
       "obsidianmd/ui/sentence-case": [
         "warn",
         {
-          brands: ["NOTE", "Flow ID"],
+          brands: ["NOTE"],
           ignoreWords: ["Access"],
           enforceCamelCaseLower: true,
         },

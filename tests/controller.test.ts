@@ -15,8 +15,10 @@ import {
 } from "@flow-industries/seal";
 import {
   type ControllerOptions,
+  deviceName,
   KEPT,
   KEY_MISSING,
+  LINK_ABANDONED,
   LOCKED_ELSEWHERE,
   messageOf,
   REMOVED,
@@ -142,6 +144,9 @@ async function harness(
     stranded?: boolean;
     held?: boolean;
     confirmed?: boolean;
+    /** Starts with nothing linked. */
+    unlinked?: boolean;
+    linkDevice?: ControllerOptions["device"]["linkDevice"];
     hold?: ControllerOptions["hold"];
     /** What ending the device's tokens at NOTE does. */
     unlink?: () => Promise<void>;
@@ -155,6 +160,7 @@ async function harness(
   await custody.credentials.write(credentials);
   await custody.checkpoints.write(checkpoint);
   if (options.confirmed ?? true) custody.confirmAccount({ did });
+  if (options.unlinked) custody.wipe();
   const local = new MemoryVault();
   const remote = new MemoryRemote();
   const index = new MemoryIndexStore();
@@ -167,7 +173,7 @@ async function harness(
     custody,
     device: {
       createDeviceSeed: () => new Uint8Array(32).fill(2),
-      linkDevice: () => new Promise(() => {}),
+      linkDevice: options.linkDevice ?? (() => new Promise(() => {})),
       openDeviceVault: async (_seed, deviceOptions) => {
         opens.count++;
         await options.opened;
@@ -642,6 +648,65 @@ describe("controller", () => {
     expect(offline.controller.phase.kind).toBe("unlinked");
     expect(offline.custody.seed()).toBeNull();
     expect(h.local.text("Here.md")).toBe("local");
+  });
+
+  test("a link that fails after NOTE handed out tokens ends them and says to check Access", async () => {
+    const h = await harness({
+      unlinked: true,
+      linkDevice: async (_seed, { credentials: store }) => {
+        await store.write(credentials);
+        throw new Error("Linking was cancelled.");
+      },
+    });
+    const failure = await h.controller
+      .link("Obsidian", new AbortController().signal)
+      .catch(messageOf);
+    expect(failure).toBe("Linking was cancelled.");
+    expect(h.ended).toEqual([credentials]);
+    expect(h.notices).toEqual([LINK_ABANDONED]);
+    expect(h.controller.phase.kind).toBe("unlinked");
+    expect(h.controller.stored()).toBe(false);
+  });
+
+  test("a link that can't be verified ends its tokens and is told once", async () => {
+    const h = await harness({
+      unlinked: true,
+      linkDevice: async (_seed, options) => {
+        await options.credentials.write(credentials);
+        await options.onRemoved?.("unverified");
+        throw new Error("unverified");
+      },
+    });
+    await h.controller
+      .link("Obsidian", new AbortController().signal)
+      .catch(messageOf);
+    expect(h.ended).toEqual([credentials]);
+    expect(h.notices).toEqual([REMOVED.unverified]);
+    expect(h.controller.phase.kind).toBe("removed");
+    expect(h.controller.stored()).toBe(false);
+  });
+
+  test("a link that fails before any token has nothing to end", async () => {
+    const h = await harness({
+      unlinked: true,
+      linkDevice: async () => {
+        throw new Error("declined");
+      },
+    });
+    await h.controller
+      .link("Obsidian", new AbortController().signal)
+      .catch(messageOf);
+    expect(h.ended).toEqual([]);
+    expect(h.notices).toEqual([]);
+  });
+
+  test("a device name is cut to what NOTE accepts", () => {
+    expect(deviceName("  Ana's Mac  ")).toBe("Ana's Mac");
+    expect(deviceName("Work\nMac")).toBe("Work Mac");
+    expect(deviceName("\u202eMac\u200b")).toBe("Mac");
+    expect(deviceName(" \u200b ")).toBe("Obsidian");
+    expect(deviceName("a".repeat(65))).toBe("a".repeat(64));
+    expect(deviceName(`${"a".repeat(63)}\u{1f600}`)).toBe("a".repeat(63));
   });
 
   test("tokens for another account than the confirmed one sync nothing until the person confirms it", async () => {

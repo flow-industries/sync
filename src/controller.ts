@@ -3,6 +3,7 @@ import type { Custody } from "./custody";
 import {
   actionNeeded,
   type DeviceCredentialStore,
+  type DeviceCredentials,
   type DeviceOptions,
   type DeviceVault,
   failureWords,
@@ -69,6 +70,8 @@ export const UNVERIFIED_SYNC =
   "NOTE or your account's host keeps answering with something this vault can't verify.";
 export const UNLINKED_HERE_ONLY =
   "This vault is unlinked here, but NOTE couldn't be told. Remove the device under Access in NOTE.";
+export const LINK_ABANDONED =
+  "Linking stopped after it was approved in NOTE. If this device still shows under Access there, remove it.";
 export const KEY_MISSING =
   "This vault's device key is missing from Obsidian's secret storage, though its link isn't. Unlink it, then link it again.";
 
@@ -108,6 +111,20 @@ const RETRY_MS = 30_000;
 const DRAIN_MS = 15_000;
 /** How long an unlink waits for NOTE to end the device's tokens. */
 const UNLINK_MS = 10_000;
+
+/** NOTE refuses a longer device name. */
+const NAME_LIMIT = 64;
+
+/** `label` as NOTE accepts it: no control or invisible characters, which it refuses, and no longer than its limit. */
+export function deviceName(label: string): string {
+  let name = "";
+  const visible = label.replace(/\p{Cc}+/gu, " ").replace(/\p{Cf}+/gu, "");
+  for (const character of visible.trim()) {
+    if (name.length + character.length > NAME_LIMIT) break;
+    name += character;
+  }
+  return name.trim() || "Obsidian";
+}
 
 /** `work`, or nothing after `limit` ms; never rejects. */
 function within(work: Promise<unknown>, limit: number): Promise<void> {
@@ -255,7 +272,7 @@ export class SyncController {
       custody.saveSeed(seed);
       await device.linkDevice(seed, {
         ...this.deviceOptions(),
-        label,
+        label: deviceName(label),
         signal,
         onPrompt: (prompt) => this.set({ kind: "linking", prompt }),
       });
@@ -265,8 +282,13 @@ export class SyncController {
       this.set({ kind: "confirm", account });
       return account;
     } catch (error) {
+      const credentials = await custody.credentials.read();
       custody.wipe();
       if (this.phase.kind !== "removed") this.set({ kind: "unlinked" });
+      if (credentials) {
+        this.options.notify(LINK_ABANDONED);
+        void this.endTokens(credentials);
+      }
       throw error;
     } finally {
       this.linking = false;
@@ -286,11 +308,17 @@ export class SyncController {
    * device's local database, then has NOTE end the tokens; the files stay.
    */
   async unlink() {
-    const { custody, device, host, fetch, notify } = this.options;
+    const { custody, notify } = this.options;
     const credentials = await custody.credentials.read();
     await this.forget();
     this.set({ kind: "unlinked" });
-    if (!credentials) return;
+    if (credentials && !(await this.endTokens(credentials)))
+      notify(UNLINKED_HERE_ONLY);
+  }
+
+  /** Has NOTE end tokens already wiped here; answers whether it confirmed that in time. */
+  private async endTokens(credentials: DeviceCredentials): Promise<boolean> {
+    const { device, host, fetch } = this.options;
     let latest = credentials;
     const store: DeviceCredentialStore = {
       read: async () => latest,
@@ -305,7 +333,7 @@ export class SyncController {
       }),
       UNLINK_MS,
     );
-    if (!ended) notify(UNLINKED_HERE_ONLY);
+    return ended;
   }
 
   async syncNow() {
@@ -423,8 +451,12 @@ export class SyncController {
       onRemoved: async (reason) => {
         // Called from inside the open that found the removal: waiting for that open would wait on itself, and its keys go now anyway.
         this.unlocking = null;
+        // A link that couldn't be verified still holds live tokens; the other removals mean NOTE already ended them.
+        const credentials =
+          reason === "unverified" ? await custody.credentials.read() : null;
         await this.forget();
         this.set({ kind: "removed", message: REMOVED[reason] });
+        if (credentials) void this.endTokens(credentials);
       },
     };
   }

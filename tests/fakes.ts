@@ -8,6 +8,7 @@ import type {
   SyncIndex,
   WriteOptions,
 } from "../src/engine";
+import { sameBytes } from "../src/hash";
 import type { IndexStore, StoredIndex } from "../src/index-store";
 import { isNotePath, pathKey } from "../src/paths";
 import type { Body, Entry } from "../src/plan";
@@ -69,9 +70,13 @@ export class MemoryVault implements LocalVault {
     this.put(path, next);
     return true;
   }
-  async overwrite(path: string, bytes: Uint8Array) {
+  async overwrite(path: string, expected: Uint8Array, next: Uint8Array) {
     this.beforeWrite?.(path);
-    this.put(path, bytes.slice());
+    const body = this.files.get(path)?.body;
+    if (!(body instanceof Uint8Array) || !sameBytes(body, expected))
+      return false;
+    this.put(path, next.slice());
+    return true;
   }
   async move(from: string, to: string) {
     const file = this.files.get(from);

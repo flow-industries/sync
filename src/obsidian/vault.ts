@@ -1,6 +1,7 @@
 import { type App, MarkdownView, normalizePath, Platform } from "obsidian";
 import type { SecretBackend } from "../custody";
 import type { LocalVault } from "../engine";
+import { sameBytes } from "../hash";
 import { parentOf, pathKey } from "../paths";
 
 const arrayBufferOf = (bytes: Uint8Array) =>
@@ -56,10 +57,13 @@ export function obsidianVault(app: App): LocalVault {
       else await vault.createBinary(target, arrayBufferOf(body));
       return true;
     },
-    async overwrite(path, bytes) {
+    async overwrite(path, expected, next) {
       const file = fileAt(path);
-      if (!file) throw new Error(`${path} is gone`);
-      await vault.modifyBinary(file, arrayBufferOf(bytes));
+      if (!file) return false;
+      const current = new Uint8Array(await vault.readBinary(file));
+      if (!sameBytes(current, expected)) return false;
+      await vault.modifyBinary(file, arrayBufferOf(next));
+      return true;
     },
     async replace(path, expected, next) {
       const file = fileAt(path);

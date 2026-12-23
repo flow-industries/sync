@@ -29,8 +29,12 @@ export interface LocalVault {
   create(path: string, body: Body): Promise<boolean>;
   /** Replaces the text only if it is still exactly `expected`. */
   replace(path: string, expected: string, next: string): Promise<boolean>;
-  /** Replaces an attachment's bytes, which the caller checked just before. */
-  overwrite(path: string, bytes: Uint8Array): Promise<void>;
+  /** Replaces an attachment's bytes only if they are still exactly `expected`. */
+  overwrite(
+    path: string,
+    expected: Uint8Array,
+    next: Uint8Array,
+  ): Promise<boolean>;
   /** Renames without rewriting links elsewhere; false when `to` is taken or `from` is gone. */
   move(from: string, to: string): Promise<boolean>;
   /** Moves the file to the trash Obsidian is set to use. */
@@ -748,11 +752,15 @@ export class SyncEngine {
   private async replaceAt(path: string, local: LocalItem, next: Body) {
     const current = await this.unchanged({ ...local, path });
     if (current === null || this.stopped) return false;
-    if (typeof current !== "string" || typeof next !== "string") {
-      await this.options.local.overwrite(path, next as Uint8Array);
-      return true;
-    }
-    return current === next || this.options.local.replace(path, current, next);
+    const { local: vault } = this.options;
+    if (typeof current === "string")
+      return (
+        typeof next === "string" &&
+        (current === next || vault.replace(path, current, next))
+      );
+    return (
+      typeof next !== "string" && (await vault.overwrite(path, current, next))
+    );
   }
 
   /**

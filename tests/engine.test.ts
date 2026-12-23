@@ -290,6 +290,32 @@ describe("engine: after the first sync", () => {
     expect(w.local.text(copy ?? "")).toBe("typed meanwhile");
   });
 
+  test("never overwrites an attachment edited while the round runs", async () => {
+    const w = await setup();
+    w.local.put("Board.canvas", new Uint8Array([1]));
+    await settled(w);
+    const id = w.remote.byPath("Board.canvas")?.id ?? "";
+    w.remote.put(id, "Board.canvas", new Uint8Array([2]));
+    w.engine.remoteChanged();
+    w.local.beforeWrite = () => {
+      w.local.beforeWrite = undefined;
+      w.local.put("Board.canvas", new Uint8Array([3]));
+    };
+    const result = await w.engine.run();
+    expect(result.failed.map(({ path }) => path)).toEqual(["Board.canvas"]);
+    expect(w.local.files.get("Board.canvas")?.body).toEqual(
+      new Uint8Array([3]),
+    );
+    await settled(w);
+    const copy = [...w.local.files.keys()].find((path) =>
+      path.startsWith("Board conflict "),
+    );
+    expect(w.local.files.get("Board.canvas")?.body).toEqual(
+      new Uint8Array([2]),
+    );
+    expect(w.local.files.get(copy ?? "")?.body).toEqual(new Uint8Array([3]));
+  });
+
   test("a NOTE edit that lands between the read and the push becomes a conflict, never overwritten", async () => {
     const w = await synced();
     const a = w.remote.byPath("A.md")?.id ?? "";
