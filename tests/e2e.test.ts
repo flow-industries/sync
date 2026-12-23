@@ -948,6 +948,32 @@ describe("an account host that returns an older copy", () => {
     expect(b.local.trashed).toEqual([]);
   }, 60_000);
 
+  test("keeps this vault's version as a copy when another device's goes on past it", async () => {
+    const { note, a, b, backup } = await edited("d7d7d");
+    restore(note, backup);
+    const write = async (...edits: string[]) => {
+      for (const text of edits) {
+        b.local.put("Plan.md", text);
+        await b.controller.syncNow();
+      }
+    };
+    await b.turn(() => write("one on the older copy"));
+    await a.turn();
+    expect(a.controller.phase.kind).toBe("open");
+    expect(a.local.text("Plan.md")).toBe("fourth");
+    await b.turn(() => write("two", "three", "four", "five", "newest there"));
+    await a.turn();
+    await a.turn();
+    expect(a.local.text("Plan.md")).toBe("newest there");
+    expect(texts(a)).toEqual([
+      "fourth",
+      "newest there",
+      "written after the backup",
+    ]);
+    expect(a.local.trashed).toEqual([]);
+    expect(a.controller.phase).toEqual({ kind: "open", status: SYNCED });
+  }, 60_000);
+
   test("keeps every file and edit when the host never takes the newer copy", async () => {
     const { note, a, backup } = await edited("c7c7c");
     restore(note, backup);
