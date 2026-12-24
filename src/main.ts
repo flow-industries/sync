@@ -75,7 +75,7 @@ export default class NoteSyncPlugin extends Plugin {
         if (this.settingTab.containerEl.isShown()) this.settingTab.display();
       },
       onTrustLoss: (loss) => trustLossNotice(loss),
-      notify: (message) => new Notice(`FLOW NOTE Sync: ${message}`, 0),
+      notify: (message) => new Notice(`FLOW NOTE: ${message}`, 0),
     });
     this.settingTab = new NoteSyncSettingTab(this.app, this);
     this.addSettingTab(this.settingTab);
@@ -164,5 +164,5 @@ function trustLossNotice({ unsigned, stale }: TrustLoss) {
       ? `Links to moved code were left as they were: ${stale.join(", ")}.`
       : "",
   ].filter(Boolean);
-  if (lines.length) new Notice(`FLOW NOTE Sync: ${lines.join(" ")}`, 15_000);
+  if (lines.length) new Notice(`FLOW NOTE: ${lines.join(" ")}`, 15_000);
 }
