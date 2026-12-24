@@ -1,6 +1,6 @@
 # AGENTS.md
 
-FLOW NOTE Sync is an Obsidian community plugin (id `flow-note`). This repository is public: keep in-house tooling, internal hosts and private links out of code, docs and commit messages.
+FLOW NOTE is an Obsidian community plugin (id `flow-note`). This repository is public: keep in-house tooling, internal hosts and private links out of code, docs and commit messages.
 
 - Use Bun 1.4.2. Before a PR, run `bun run lint`, `bun run lint:obsidian` (no errors), `bun run typecheck`, `bun test`, `bun run build` and `bun run smoke`.
 - `manifest.json` stays at the root. Never change the plugin `id`. A release tag equals the manifest `version`, with no `v`.

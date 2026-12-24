@@ -192,7 +192,7 @@ export class NoteSyncSettingTab extends PluginSettingTab {
         ? `Not synced (a script another plugin could run, a name one side can't store, a name that differs only in case, or an attachment over 32 MB): ${round.unsyncable.slice(0, 5).join(", ")}${round.unsyncable.length > 5 ? "…" : ""}`
         : "",
       round.unreadable
-        ? `NOTE holds ${round.unreadable} items this version of the plugin can't read. Until it can, files deleted in NOTE stay here. Update FLOW NOTE Sync.`
+        ? `NOTE holds ${round.unreadable} items this version of the plugin can't read. Until it can, files deleted in NOTE stay here. Update the FLOW NOTE plugin.`
         : "",
       round.held.local || round.held.remote
         ? `Held back: ${round.held.local} deletions here and ${round.held.remote} in NOTE. Sync now to review them.`

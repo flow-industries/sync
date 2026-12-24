@@ -82,7 +82,7 @@ export const HOST_RATE = "Your account's host is limiting uploads.";
 export const LINK_ENDED =
   "This link is no longer valid. Link this vault again.";
 export const OUTDATED =
-  "NOTE didn't accept this version of the plugin. Update FLOW NOTE Sync, then try again.";
+  "NOTE didn't accept this version of the plugin. Update the FLOW NOTE plugin, then try again.";
 export const UNREADABLE =
   "The answer from NOTE or your account's host couldn't be read. Try again later.";
 export const REFUSED = "NOTE couldn't complete that. Try again later.";
