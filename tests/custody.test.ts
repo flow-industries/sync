@@ -28,6 +28,7 @@ const checkpoint: DeviceCheckpoint = {
   vault: "vault",
   epoch: 1,
   pinned: {
+    format: 4,
     statement: "s",
     sequence: 1,
     admins: ["a"],

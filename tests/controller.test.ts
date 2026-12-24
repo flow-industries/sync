@@ -76,7 +76,13 @@ const credentials = {
 const checkpoint = {
   vault: "vault",
   epoch: 1,
-  pinned: { statement: "s", sequence: 1, admins: ["a"], recipients: ["a"] },
+  pinned: {
+    format: 4 as const,
+    statement: "s",
+    sequence: 1,
+    admins: ["a"],
+    recipients: ["a"],
+  },
   trust: "handed" as const,
   runners: [],
 };
