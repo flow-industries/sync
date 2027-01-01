@@ -1,13 +1,13 @@
 # FLOW NOTE
 
-An Obsidian plugin that keeps a vault in sync, both ways, with your end-to-end encrypted [NOTE](https://note.flow.talk) notepad. You approve it once in your browser; after that it syncs without asking for your passkey. Notes are encrypted on this device before they leave it.
+An Obsidian plugin that keeps a vault in sync, both ways, with your end-to-end encrypted [NOTE](https://note.flow.industries) notepad. You approve it once in your browser; after that it syncs without asking for your passkey. Notes are encrypted on this device before they leave it.
 
 FLOW NOTE needs an account with a NOTE notepad, and Obsidian 1.11.5 or later.
 
 ## Linking
 
 1. Open **Settings → FLOW NOTE** and select **Link**, or run **FLOW NOTE: Link this vault** from the command palette.
-2. The plugin shows a link code (`XXXX-XXXX`) and an 8-character device code (`XXXX XXXX`), and opens `note.flow.talk/link` in your default browser, at an address it builds itself from the link code.
+2. The plugin shows a link code (`XXXX-XXXX`) and an 8-character device code (`XXXX XXXX`), and opens `note.flow.industries/link` in your default browser, at an address it builds itself from the link code.
 3. Approve from the browser where you use NOTE, such as the one that set up or recovered your notepad. If that's another browser or profile, select **Copy link** and open the link there. A browser that has never opened your notepad can't approve, and neither can one that NOTE says can't change who has access to your notepad. On that page, sign in if asked, enter the link code if the page asks for one, type the device code and approve with your passkey. The device code never leaves this device any other way: NOTE's server only ever sees a slow hash of it, so it can't swap in keys or a notepad of its own.
 4. Back in Obsidian, the plugin shows the account it was linked to: its account ID, and its handle when the handle checks out both ways, with the domain that vouched for it set apart so a lookalike such as `alice-flow.talk.example` reads as `talk.example`. **Nothing syncs until you confirm it is yours.** A code someone else guessed and approved would otherwise bind your vault to their notepad.
 
@@ -74,7 +74,7 @@ The plugin also keeps two caches in Obsidian's app data, never in the vault: the
 
 ## Network use
 
-- **note.flow.talk** (NOTE): links the device, refreshes and ends its tokens, and saves your encrypted notepad to your account's host. Only the device name, its public keys, a slow hash of the device code and ciphertext leave this device. It is also opened in your browser to approve the link.
+- **note.flow.industries** (NOTE): links the device, refreshes and ends its tokens, and saves your encrypted notepad to your account's host. Only the device name, its public keys, a slow hash of the device code and ciphertext leave this device. It is also opened in your browser to approve the link.
 - **Your account's host**: your encrypted notepad is read straight from it, with no credentials.
 - **plc.directory**, or a `did:web` account's own domain: asked which host your account is on, and at linking for the account's handle.
 - **Your handle's domain** (`https://<handle>/.well-known/atproto-did`): read once at linking, to check the handle.
